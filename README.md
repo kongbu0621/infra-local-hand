@@ -20,16 +20,22 @@
 
 ## 与其他组件的关系
 
-四个组件分别承担任务执行、成果保存、生产协调和运行知识管理。Local Hand 与 Ledger 已有可选归档接入；P 已接通任务执行、成果读回与候选验收；K 已有知识审查、版本、采用与反馈接口。实际执行、知识准入和生产资格分别核对。
+组件分别承担机器执行、内容存储、模型调用、知识治理和业务协调。Local Hand 与 Ledger 已有可选归档接入；P 已接通任务执行、成果读回与候选验收；K 已有知识审查、版本、采用与反馈接口。实际执行、知识准入和生产资格分别核对。
 
-| 组件 | 主要职责与本仓关系 |
-| --- | --- |
-| **infra-local-hand** | 执行获准任务，保留原任务状态，返回结果和封存证据；生产目标与后续决策由调用方负责 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果身份、版本、内容与来源；本仓可选的 `local-hand-archive` 已能将成功封存的任务结果归档并按准确版本读回 |
-| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 已接入的调用方：通过本仓公共入口准备、提交、查询和取消任务，协调修复、成果核对与候选验收；候选验收不等于补丁已应用 |
-| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 运行知识组件：P 或其他应用通过 K 公共接口采用已审查的准确版本，并回流原任务结果；K 管理候选、审查与知识生命周期，不直接管理本仓任务 |
+| 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
+| --- | --- | --- |
+| **infra-local-hand** | 执行获准机器任务，返回原任务状态、结果与封存证据 | 执行获准任务并保留原状态；生产目标和后续采用由调用方负责 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 已有可选归档，将成功封存结果保存并按准确版本读回 |
+| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 已接入的调用方：准备、提交、查询、取消及候选验收；验收不等于补丁已应用 |
+| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | P 或应用可采用已审查知识并回流结果；K 不直接管理本仓任务 |
+| [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 模型调用与机器执行各有独立身份和记录；应用可按需组合，不把本仓当作第二个模型运行器 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划消费应用提供的执行材料并生成候选；生成文字不授予工具执行权限，新组件接入待实现 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划经应用关联任务材料、条件与依赖；查询关系不直接触发机器操作，接入待实现 |
+| [local-llm-cross-platform-benchmark](https://github.com/kongbu0621/local-llm-cross-platform-benchmark) | 保存限定条件下的模型实测、质量与性能记录及可复现依据 | 可由部署者在获准范围执行评测；本仓不是默认评测服务，专用任务接入未实现 |
 
 应用可直接使用 Local Hand，接入 P 或 K 不是执行任务的前提。现有归档的安装与使用方式见下方[与 Artifact Ledger 配合](#与-artifact-ledger-配合)。
+
+新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
 
 ## 工具 API 一览
 
