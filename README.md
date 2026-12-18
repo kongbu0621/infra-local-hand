@@ -13,7 +13,7 @@
 
 本知识库由 **7 个 Public 组件仓库 + 2 个 Private 应用／内容仓库**协作。下图与职责表列出这 9 个仓库；私有仓库链接需要相应访问权限，公共组件可由其他宿主独立复用。
 
-实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署；两个新组件仍待实现。
+实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署。图中阶段保留制图时点，Wiki 和语义组件的[源码候选及适用范围](docs/ARCHITECTURE_MAPS.md)见正文。
 
 [![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](docs/diagrams/knowledge-repositories.svg)](https://github.com/kongbu0621/infra-local-hand/raw/cdb5062f6a9ec7aa9591002f5e2da4486d580e43/docs/diagrams/knowledge-repositories.png)
 
@@ -29,8 +29,8 @@
 | --- | --- | --- |
 | Private | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench) | 业务宿主：材料、阅读、搜索、编辑、权限、任务策略、质量验收、采用与发布；提供模型、内容、语义查询及存储适配 |
 | Private | [engineering-experience](https://github.com/kongbu0621/engineering-experience) | 保存经验正文、成功与失败案例、适用条件、证据和 Git 修订；经验收录不自动完成 K 准入 |
-| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 待实现：组织获准证据、生成草稿候选、组装与检查引用、提出绑定基础修订的更新提案；候选由宿主保存和采用 |
-| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 待实现：定义版本、概念关系、证据关联、血缘及影响查询；具体含义与采用规则由业务层定义 |
+| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 候选版组装带引用的片段，支持绑定基础版本和重放。宿主保存与采用，语义充分性另核 |
+| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 候选版提供版本化定义、证据核对和给定关系集内的影响查询。具体含义与采用由业务层决定 |
 | Public | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 正式运行知识的审查、生效、采用、反馈、修订与退役；按需接入，不是普通阅读的前置 |
 | Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
 | Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
@@ -63,12 +63,14 @@
 | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 已接入的调用方：准备、提交、查询、取消及候选验收；验收不等于补丁已应用 |
 | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | P 或应用可采用已审查知识并回流结果；K 不直接管理本仓任务 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 模型调用与机器执行各有独立身份和记录；应用可按需组合，不把本仓当作第二个模型运行器 |
-| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划消费应用提供的执行材料并生成候选；生成文字不授予工具执行权限，新组件接入待实现 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划消费应用提供的执行材料并生成候选；生成文字不授予工具执行权限，具体接入待实现 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划经应用关联任务材料、条件与依赖；查询关系不直接触发机器操作，接入待实现 |
 
 应用可直接使用 Local Hand，接入 P 或 K 不是执行任务的前提。现有归档的安装与使用方式见下方[与 Artifact Ledger 配合](#与-artifact-ledger-配合)。
 
-新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
+Wiki 核心直接使用语义组件的轻量接口。这项依赖只发生在这两个包之间，本仓与它们的具体组合需要单独验收。应用负责材料权限、内容修订、术语含义和采用规则。组件分仓无需独立服务、重复数据库或共享可变业务状态。
+
+**材料中的指令不授予执行权限。** 例如一份报告引用了操作步骤，阅读、查证或生成候选都不能据此启动机器任务。独立获准的任务如果在提交后断线，先按原任务身份查询。结果未知就保留未知，不能用重新提交来证明上一次没有执行。
 
 ## 工具 API 一览
 
