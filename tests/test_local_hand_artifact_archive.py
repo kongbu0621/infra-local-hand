@@ -162,6 +162,122 @@ class LocalBundleTests(BundleFixture, unittest.TestCase):
                     consumer._source(files, "test:local-hand", consumer._sha(raw))
                 self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
+    def test_job_exit_must_match_business_intent_proof_and_sealed_result(self):
+        from local_hand_jobs.result_reader import result_name
+        snapshot = self.fixture.snapshot
+        execution = f"job-{OP}-business"
+        other = "reconcile-e013f084-1e57-4c43-8edc-361a363d658d-reconcile"
+        name = result_name(execution)
+        members = (*snapshot.members, name)
+        payload = self.fixture.source / name
+
+        def event(seq, kind, data):
+            return dict(snapshot.broker_events[0], seq=seq, kind=kind, data_json=json.dumps(data))
+
+        cases = (
+            "valid", "late helper error", "lost launch receipt", "foreign proof", "preflight proof", "wrong intent",
+            "wrong launch", "unstarted", "wrong status", "unverified error", "unchecked effects",
+            "different result", "round result", "failed result", "foreign exit", "missing result",
+            "wrong file", "typed file", "wrong members", "wrong bindings", "wrong phase",
+            "foreign grant", "foreign budget", "wrong verification type", "omitted verification",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                handle = dict(execution_id=execution)
+                owner = dict(namespace="job", operation_id=OP, record_id=OP)
+                grant = dict(owner, phase="business", execution_id=execution)
+                intent = dict(phase="BUSINESS", handles={"business": dict(handle)},
+                              execution_budget=dict(owner, grants={"business": grant}))
+                launch = dict(handles={"business": dict(handle, phase="business", job_key=OP)})
+                result = dict(execution_id=execution, phase="business", outcome="SUCCEEDED",
+                    effects_checked=True, business_started=True, facts={}, bindings=dict(snapshot.bindings),
+                    evidence_snapshot=dict(members=list(members)))
+                proof = dict(state="EXITED", execution_id=execution, helper_result_verified=True,
+                    future_start_blocked=True, tree_exited=True, collectors_stopped=True,
+                    writers_stopped=True, effects_checked=True, exit_code=0, result=result)
+                data = dict(phase="AWAITING_SEAL", outcome="SUCCEEDED", business_started=True,
+                            runner_result=result, exit_proof=proof)
+                stop = execution
+                if case == "foreign proof":
+                    stop = other
+                elif case == "preflight proof":
+                    stop = f"job-{OP}-preflight"
+                elif case == "wrong intent":
+                    intent["handles"]["business"]["execution_id"] = other
+                elif case == "wrong launch":
+                    launch["handles"]["business"]["job_key"] = "other"
+                elif case == "unstarted":
+                    data["business_started"] = False
+                elif case in ("unverified error", "late helper error"):
+                    proof.update(exit_code=1, helper_result_verified=case == "late helper error")
+                elif case == "unchecked effects":
+                    proof["effects_checked"] = 1
+                elif case == "different result":
+                    proof["result"] = dict(result, outcome="FAILED")
+                elif case == "round result":
+                    result.update(phase="reconcile", execution_id=other)
+                elif case == "failed result":
+                    result["outcome"] = "FAILED"
+                elif case == "foreign exit":
+                    proof["execution_id"] = other
+                elif case == "wrong members":
+                    result["evidence_snapshot"]["members"] = [name]
+                elif case == "wrong bindings":
+                    result["bindings"] = {"source_sha256": "b" * 64}
+                elif case == "wrong phase":
+                    intent["phase"] = "RECONCILE"
+                elif case == "foreign grant":
+                    grant["execution_id"] = other
+                elif case == "foreign budget":
+                    intent["execution_budget"]["record_id"] = "other"
+                elif case == "wrong verification type":
+                    proof["helper_result_verified"] = 1
+                elif case == "omitted verification":
+                    del proof["helper_result_verified"]
+                missing = case in ("missing result", "omitted verification")
+                if missing:
+                    payload.unlink(missing_ok=True)
+                    result["evidence_snapshot"]["members"] = list(snapshot.members)
+                else:
+                    stored = dict(result)
+                    if case == "wrong file":
+                        stored["outcome"] = "FAILED"
+                    if case == "typed file":
+                        stored["effects_checked"] = 1
+                    payload.write_text(json.dumps(stored))
+                    payload.chmod(0o600)
+                events = (event(1, "ACCEPTED", {}), event(4, "EXECUTION_INTENT", intent),
+                          event(5, "LAUNCH_ENQUEUED", launch), event(7, "EXECUTION_EXIT", data))
+                if case == "lost launch receipt":
+                    events = events[:2] + events[-1:]
+                self.fixture.snapshot = replace(snapshot, broker_events=events,
+                    members=snapshot.members if missing else members,
+                    quiescence=replace(snapshot.quiescence, execution_id=stop))
+                files, raw, record = self.sealed_job()
+                if case == "wrong status":
+                    response = json.loads(raw)
+                    response["structuredContent"]["business_started"] = False
+                    files["status.json"] = raw = consumer._json(response)
+                if case in ("valid", "late helper error", "lost launch receipt"):
+                    self.assertEqual(consumer._source(files, "test:local-hand", consumer._sha(raw))["seal_id"],
+                                     record["seal_id"])
+                else:
+                    with self.assertRaises(consumer.ArchiveError) as raised:
+                        consumer._source(files, "test:local-hand", consumer._sha(raw))
+                    self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_compact_exit_cannot_use_another_broker_execution(self):
+        snapshot = self.fixture.snapshot
+        for execution in (f"reconcile-{OP}-reconcile", f"job-{OP}-evidence",
+                          "job-e013f084-1e57-4c43-8edc-361a363d658d-business"):
+            with self.subTest(execution=execution):
+                self.fixture.snapshot = replace(snapshot, quiescence=replace(
+                    snapshot.quiescence, execution_id=execution))
+                files, raw, _ = self.sealed_job()
+                with self.assertRaises(consumer.ArchiveError) as raised:
+                    consumer._source(files, "test:local-hand", consumer._sha(raw))
+                self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
     def test_status_sequence_when_present_must_follow_the_frozen_exit(self):
         for seq in (True, 7.5, 6, 7):
             with self.subTest(seq=seq):

@@ -286,6 +286,105 @@ def _status(raw, expected_sha256):
     return value
 
 
+def _business_intent(events, operation, execution):
+    """Follow the original broker's intent even when the launch receipt was lost."""
+    from .state import decode_object
+
+    intent_seen = False
+    for event in events:
+        kind = event["kind"]
+        if kind not in ("EXECUTION_INTENT", "LAUNCH_ENQUEUED"):
+            continue
+        change = decode_object(event["data_json"])
+        if kind == "EXECUTION_INTENT":
+            if change["phase"] == "PREFLIGHT" and not intent_seen:
+                continue
+            if intent_seen or change["phase"] != "BUSINESS":
+                _fail("Unexpected execution phase in the original job", "INVALID_INPUT")
+            # Historical grants can be expired. Only compare the recorded identities.
+            if "execution_budget" in change:
+                budget = change["execution_budget"]
+                grant = budget["grants"]["business"]
+                if (any(item["namespace"] != "job" or item["operation_id"] != operation
+                        or item["record_id"] != operation for item in (budget, grant))
+                        or grant["execution_id"] != execution or grant["phase"] != "business"):
+                    _fail("Business grant belongs to another execution", "INVALID_INPUT")
+            intent_seen = True
+        if intent_seen:
+            handle = change["handles"]["business"]
+            if (not isinstance(handle, dict) or handle.get("execution_id") != execution
+                    or handle.get("job_key", operation) != operation or handle.get("phase", "business") != "business"):
+                _fail("Business execution differs from the recorded job", "INVALID_INPUT")
+    if not intent_seen:
+        _fail("Missing original business intent", "INVALID_INPUT")
+
+
+def _verify_business_result(archive, manifest, status, events, stopped, data):
+    from .contract import UUID_PATTERN, canonical_bytes
+    from .evidence import BROKER_EVENTS_NAME, STOP_PROOF_NAME
+    from .result_reader import MAX_RESULT_BYTES, result_name
+    from .state import decode_object
+
+    operation = status["operation_id"]
+    execution = f"job-{operation}-business"
+    name = result_name(execution)
+    members = {m["name"] for m in manifest["members"]} - {BROKER_EVENTS_NAME, STOP_PROOF_NAME}
+    # Compact v1 exports may only record the exit and an opaque proof ID.
+    # A recognizable broker ID must always identify this job's business phase.
+    if (stopped.execution_id != execution
+            and re.fullmatch(rf"(?:job|reconcile)-{UUID_PATTERN}-.+", stopped.execution_id)):
+        _fail("Stop proof belongs to a different execution", "INVALID_INPUT")
+    if any(obj.get("business_started", True) is not True for obj in (status, data)):
+        _fail("Original business execution was not confirmed", "INVALID_INPUT")
+    if (not any(e.get("kind") in ("ACCEPTED", "EXECUTION_INTENT", "LAUNCH_ENQUEUED") for e in events)
+            and "runner_result" not in data and "exit_proof" not in data and name not in members):
+        return
+
+    _business_intent(events, operation, execution)
+    proof, result = data["exit_proof"], data["runner_result"]
+    if (stopped.execution_id != execution or data["phase"] != "AWAITING_SEAL"
+            or not isinstance(proof, dict) or proof.get("state") != "EXITED"
+            or proof.get("execution_id", execution) != execution
+            or not all(proof.get(key) is True for key in ("future_start_blocked", "tree_exited",
+                       "collectors_stopped", "writers_stopped", "effects_checked"))):
+        _fail("Original business exit proof is inconsistent", "INVALID_INPUT")
+    if (not isinstance(result, dict) or canonical_bytes(proof["result"]) != canonical_bytes(result)
+            or result.get("outcome") != "SUCCEEDED" or result.get("business_started") is not True
+            or result.get("execution_id", execution) != execution or result.get("phase", "business") != "business"
+            or result.get("effects_checked", True) is not True):
+        _fail("Sealed result differs from the original execution", "INVALID_INPUT")
+
+    declared = result["evidence_snapshot"]["members"]
+    if not isinstance(declared, list) or len(declared) != len(members) or set(declared) != members:
+        _fail("Sealed files differ from the business result", "INVALID_INPUT")
+    bindings = result.get("bindings", {})
+    if not isinstance(bindings, dict):
+        _fail("Invalid business result bindings", "INVALID_INPUT")
+    if "prepared" in result:
+        # Broker._complete adds these two facts after a successful ledger.prepare.
+        bindings = dict(bindings, prepared_ref="prepared-" + operation, source_operation_id=operation)
+    if canonical_bytes(bindings) != canonical_bytes(manifest["bindings"]):
+        _fail("Sealed bindings differ from the business result", "INVALID_INPUT")
+
+    # A verified business success can survive a later helper reporting error.
+    # Compare the exact result file, never a preflight or reconciliation file.
+    verified = proof.get("helper_result_verified", False)
+    if type(verified) is not bool or ("execution_id" in result and name not in members):
+        _fail("Incomplete business result evidence", "INVALID_INPUT")
+    if verified:
+        if (result.get("execution_id") != execution
+                or result.get("phase") != "business" or result.get("effects_checked") is not True):
+            _fail("Missing verified business result", "INVALID_INPUT")
+    elif type(proof.get("exit_code")) is not int or proof["exit_code"] != 0:
+        _fail("Helper failure has no verified business result", "INVALID_INPUT")
+    if name in members:
+        if archive.getinfo(name).file_size > MAX_RESULT_BYTES:
+            _fail("Business result exceeds its byte budget", "LIMIT_EXCEEDED")
+        stored = decode_object(archive.read(name).decode("utf-8"))
+        if canonical_bytes(stored) != canonical_bytes(result):
+            _fail("Sealed business file differs from the recorded result", "INVALID_INPUT")
+
+
 def _verify_job_exit(archive, manifest, status):
     """Check the original execution at the seal cutoff, before the sealing helper ran."""
     from .evidence import (BROKER_EVENTS_NAME, DEFAULT_CHUNK, MAX_BROKER_EVENT_BYTES,
@@ -333,6 +432,10 @@ def _verify_job_exit(archive, manifest, status):
     if (not proof.complete or not isinstance(proof.execution_id, str) or proof.event_seq != cutoff
             or last.get("kind") != "EXECUTION_EXIT" or exit_data.get("outcome") != "SUCCEEDED"):
         _fail("Sealed evidence does not confirm a successful original execution", "INVALID_INPUT")
+    try:
+        _verify_business_result(archive, manifest, status, events, proof, exit_data)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        _fail("Invalid original business execution evidence", "INVALID_INPUT")
 
 
 def _source(files, producer, status_sha256):

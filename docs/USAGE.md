@@ -96,6 +96,19 @@ because seal registration happens afterwards. A request digest in the seal's
 bindings must match the status. Older exports may omit these optional fields.
 Keep the original files if the status conflicts with the frozen execution.
 
+For a full broker log, the business intent, any recorded grant and launch
+receipt, the stop proof and the execution result must identify the same
+original job. The consumer checks the declared file list and bindings against
+the seal. For a verified helper result it also opens the business result file
+by its execution ID and compares its JSON values and types with the recorded
+result. A later helper reporting error can coexist with a verified business
+success. A missing launch receipt alone does not invalidate that proof.
+
+Compact v1 exports may have only an exit event and an opaque stop proof ID.
+They remain readable, but cannot establish the omitted launch details.
+An explicit broker ID for another task, a reconciliation or a different
+phase is rejected even in a compact export.
+
 A reconciliation has its own outcome and seal. Query the job without
 `reconcile_id`. A status with a top-level `reconcile_id` or a verified bundle
 for a reconciliation is rejected before staging. The same check runs on
