@@ -35,7 +35,7 @@
 | Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
 | Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
 | Public | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 模型服务配置、调用身份、协议、用量、预算、取消及恢复；不接管业务质量和发布决定 |
-| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 准确内容、稳定身份、不可变版本、来源与读写回执；不决定知识是否生效 |
+| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存原件、稳定身份、不可变版本、来源和成功写入记录。读取时可核对内容，知识是否生效由 K 决定 |
 
 经验库保存经验正文，Wiki 核心生成整理候选，K 管理正式运行知识生命周期，三者各有职责。具体业务语义由业务层定义，语义组件提供通用机制；P 与 Local Hand 按需使用，普通阅读与编辑不必经过它们。9 个仓库不意味着 9 个数据库：各组件通过明确接口操作所属记录，并引用准确内容版本。
 <!-- knowledge-collaboration:end -->
@@ -47,7 +47,7 @@
 | 怎么让应用在指定机器上完成一项操作？ | 按登记的任务类型和资源引用准备、提交并执行任务 |
 | 任务是在运行、已经结束，还是结果未知？ | 用原任务 ID 查询执行、业务结果和证据状态 |
 | 连接中断后，怎样继续确认结果？ | 沿同一任务和账本核对，保留未知事实，避免重复执行业务 |
-| 怎样取消任务？ | 记录取消请求、停止原执行，并继续核对退出证明 |
+| 怎样取消任务？ | 对原目标申请取消并核对最终状态。已结束的任务保留原结果 |
 | 怎样把执行结果带回来？ | 返回状态、文件清单和分块证据，供调用方完整取回并校验 |
 
 例如，对一个已登记项目修改单个文件：Local Hand 在任务独立副本中执行修改和固定验证，返回补丁、前后内容与验证输出。调用方核对证据后，再用[本地应用入口](docs/USAGE.md#land-a-verified-workspace-edit-locally)检查并应用到目标副本；任务完成本身不会自动提交或合并 Git。
@@ -59,7 +59,7 @@
 | 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
 | --- | --- | --- |
 | **infra-local-hand** | 执行获准机器任务，返回原任务状态、结果与封存证据 | 执行获准任务并保留原状态；生产目标和后续采用由调用方负责 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 已有可选归档，将成功封存结果保存并按准确版本读回 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 可选归档保存执行成功且证据已封存的原任务，按准确版本读回 |
 | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 已接入的调用方：准备、提交、查询、取消及候选验收；验收不等于补丁已应用 |
 | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | P 或应用可采用已审查知识并回流结果；K 不直接管理本仓任务 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 模型调用与机器执行各有独立身份和记录；应用可按需组合，不把本仓当作第二个模型运行器 |
@@ -75,13 +75,13 @@ Wiki 核心直接使用语义组件的轻量接口。这项依赖只发生在这
 ## 工具 API 一览
 
 下面列出常驻入口支持的 **8 个工具**。这些名称用于 MCP 工具调用；本地 CLI 也可调用所连接后端支持的同名工具。
-实际暴露和可调用的范围取决于运行模式、部署配置及调用者权限，先用 `lh_capabilities` 确认获准的作业与资源引用。
+先用 `lh_capabilities` 查看当前入口的任务类型和资源引用。发现工具或看到某个类型只说明入口提供该能力。准备、提交、查状态、取消和取证据时，后端分别检查权限及适用的任务归属。
 
 ### 查询与读取（5 个）
 
 | API 与用途 |
 |---|
-| **查能力** · `lh_capabilities`<br/>查询获准使用的功能、资源引用和身份绑定；预备单任务入口还可返回原 `prepared_request` |
+| **查能力** · `lh_capabilities`<br/>查询入口提供的功能、资源引用和身份绑定；预备单任务入口还可返回原 `prepared_request` |
 | **读源码** · `lh_workspace_read`<br/>读取已登记项目来源快照中的 UTF-8 文件，返回原文、SHA-256 和源码提交；读取不会准备或提交任务 |
 | **查状态** · `lh_job_status`<br/>按原 `operation_id` 查询执行、业务结果和证据状态；查询不会重放业务 |
 | **列证据** · `lh_evidence_manifest`<br/>按任务分页读取已封存的证据清单，包括文件的 `artifact_id`、大小和 SHA-256 |
@@ -100,6 +100,10 @@ Wiki 核心直接使用语义组件的轻量接口。这项依赖只发生在这
 
 源码还定义了 `lh_job_reconcile`，用于核对原任务已产生的影响；**当前常驻入口不提供它**。
 它与恢复连接后的状态查询不同，其他入口是否可用以服务暴露的工具及权限为准。
+
+**断线后怎样查回原任务？** 在原节点以原主体调用 `lh_job_status`，只传原 `operation_id`，将返回的 ID 和 `request_digest` 与提交前保存的请求比对。若返回 `NOT_FOUND`，先核对入口及原任务记录。单次未查到不足以决定重新执行。
+
+即使任务 ID 和请求摘要都相同，带顶层 `reconcile_id` 的结果也只回答该轮核对是否成功。例如任务启动前已取消，后续核对仍可能成功。取原任务证据时，按原任务的 `seal_refs` 选择对应文件，排除核对轮次的封存包。
 
 完整参数与必填字段以已连接服务的工具 schema 为准。运行模式、参数和调用约束见
 [作业使用说明](docs/USAGE.md#作业入口与运行模式)；源码定义见
@@ -276,9 +280,9 @@ Host（宿主应用），其中连接 MCP Server 的组件称为 Client（客户
 
 ## 开始使用
 
-1. **确认部署与权限。** 已有服务时先读取 `lh_capabilities`，确认允许的作业、项目或运行环境引用。新部署从[构建与安装](docs/USAGE.md#build-and-install)及[服务部署输入](docs/USAGE.md#job-service-deployment-inputs)开始；管理组件需另行部署，安装 wheel 不会自动建立可用的远程服务。
-2. **按入口模式提交确定的任务。** 常驻入口使用新的任务 UUID 调用 `lh_job_prepare`；`PREPARING` 时沿同一 UUID 和参数查询，`READY` 后原样提交返回的 `request`。预备单任务入口则提交能力返回中的原 `prepared_request`；只读入口不能准备或提交新任务。
-3. **沿原任务查询或取消。** 保存完整原请求及 `operation_id`、`request_digest`；响应丢失先查原任务，不能换一个 ID 重试结果未知的业务。取消已受理不等于进程已退出。
+1. **确认部署与权限。** 已有服务时先读取 `lh_capabilities`，查看任务类型和项目引用，确认当前主体有相应操作权限。新部署从[构建与安装](docs/USAGE.md#build-and-install)及[服务部署输入](docs/USAGE.md#job-service-deployment-inputs)开始；管理组件需另行部署，安装 wheel 不会自动建立可用的远程服务。
+2. **按入口模式提交确定的任务。** 提交前保存原请求、任务 ID 和请求摘要。 常驻入口使用新的任务 UUID 调用 `lh_job_prepare`；`PREPARING` 时沿同一 UUID 和参数查询，`READY` 后原样提交返回的 `request`。预备单任务入口则提交能力返回中的原 `prepared_request`；只读入口不能准备或提交新任务。
+3. **沿原任务查询或取消。** 响应丢失先查原任务。申请取消时传原 `operation_id`，将原请求摘要填入 `expected_request_digest`，取消整个任务使用 `target={"kind":"job"}`。启动前取消可返回 `CANCELLED_BEFORE_START`，已运行的任务还需检查退出证明。
 4. **取回并核对结果。** 查询状态；证据封存后，读取 `lh_evidence_manifest` 与 `lh_evidence_read_chunk`，完整组装文件，并按可信返回核对原任务关联、大小和摘要，再决定如何使用结果。
 
 入口模式与当前工具参数见[作业使用说明](docs/USAGE.md#作业入口与运行模式)；取消、恢复和证据的设计约束见[作业架构](docs/a2-execution/ARCHITECTURE.md#ax-a07-mcp-工具和二进制证据r03r04r07r08r09)。
@@ -287,7 +291,7 @@ Host（宿主应用），其中连接 MCP Server 的组件称为 Client（客户
 
 Local Hand 负责执行任务和取回结果；[Artifact Ledger](https://github.com/kongbu0621/infra-artifact-ledger) 为数字成果保存稳定身份、不可变版本、内容及来源关系。
 
-可选的 `local-hand-archive` 能将已经成功封存的单个任务结果保存到独立 Ledger，再按返回的制品 ID 和版本 ID 读回原证据。当前消费者支持 Linux；归档不会重新执行任务，也不会自动应用补丁。安装、可信输入与重试方式见[结果归档](docs/USAGE.md#archive-and-read-a-completed-result-locally)。普通 Local Hand 使用不依赖安装 Ledger。恢复归档数据库时，可通过[恢复检查点与显式绑定](docs/USAGE.md#resume-an-archive-after-database-restoration)核对原内容和回执，再接续原任务；该入口不会重跑业务。
+可选的 `local-hand-archive` 能将执行成功且证据已封存的原任务结果保存到独立 Ledger，再按返回的制品 ID 和版本 ID 读回原证据。当前消费者支持 Linux；归档不会重新执行任务，也不会自动应用补丁。安装、可信输入与重试方式见[结果归档](docs/USAGE.md#archive-and-read-a-completed-result-locally)。普通 Local Hand 使用不依赖安装 Ledger。恢复归档数据库时，可通过[恢复检查点与显式绑定](docs/USAGE.md#resume-an-archive-after-database-restoration)核对原内容和回执，再接续原任务；该入口不会重跑业务。
 
 ### 日常归档命令速查
 
@@ -295,7 +299,7 @@ Local Hand 负责执行任务和取回结果；[Artifact Ledger](https://github.
 
 | 命令 | 什么时候使用 | 得到什么 |
 | --- | --- | --- |
-| `archive` | 已取得同一成功、已封存任务的完整证据及可信摘要时 | 校验证据并保存成果，返回准确的 Artifact ID、Version ID 和文件摘要 |
+| `archive` | 原任务为 `TERMINAL / EXITED / SUCCEEDED / SEALED`，已取得唯一封存引用、完整证据及可信状态摘要时 | 校验证据并保存成果，返回准确的 Artifact ID、Version ID 和文件摘要 |
 | `resume` | 归档调用中断或结果不明，已确认原归档进程退出后 | 按原 producer 和 operation ID 核对、接续已暂存请求；已有成功写入复用原回执 |
 | `read` | 需要审查、交付或继续使用已归档成果时 | 按指定 Artifact ID 和 Version ID 校验并取回文件，写入一个尚不存在的新目录 |
 

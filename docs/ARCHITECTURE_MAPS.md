@@ -4,6 +4,8 @@
 
 本文保存知识库组件的架构、协作、技术及存储视图。本仓包含独立的图源、SVG、高清 PNG 和配套文字说明，导航与放大链接均访问本仓版本。**核心范围为 7 个 Public 组件与 2 个 Private 应用／内容仓库，共 9 仓；图一另用通用角色表示设计、工程与业务上下文。工作台另保留 13 仓生态参考图，两种范围分别标明。** **这是目标设计与实现顺序的说明，不是能力全部交付或部署成功的证明。**
 
+图中 Ledger 的“读写回执”里，读取返回当次结果，只有成功写入才保留幂等记录。详见[内容库与可选归档](DATABASE_MAP.md#d2)。
+
 文中的“已有”指集成宿主的源码基础，不代表本仓提供工作台，也不代表某个部署已经升级。关系图是接口协作图，不是安装依赖清单。箭头旁的文字说明其含义；虚线用于经宿主适配、可选能力、参考或验收约束，不代表所有虚线都有相同运行状态。
 
 <a id="architecture"></a>
@@ -64,7 +66,7 @@
 | Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
 | Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
 | Public | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 模型服务配置、调用身份、协议、用量、预算、取消及恢复；不接管业务质量和发布决定 |
-| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 准确内容、稳定身份、不可变版本、来源与读写回执；不决定知识是否生效 |
+| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存原件、稳定身份、不可变版本、来源和成功写入记录。读取时可核对内容，知识是否生效由 K 决定 |
 
 在上述源码版本中，[Wiki 核心 0.1.0a4 的包声明](https://github.com/kongbu0621/llm-wiki-core/blob/85a37fffd544c5866f398d6bf85d16cea19b84f5/pyproject.toml#L6-L9)直接指定 `knowledge-semantics==0.1.0a1`。完整语义查询、内容存储与模型调用通过宿主端口组合，不将整套基础设施变成核心库的强制依赖。图中各项组合的实际接入和验收结果由各使用方分别核对。
 
