@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import time
 
-from .contract import JobError, Principal, canonical_bytes, validate_tool_args
+from .contract import JobError, MAX_SAFE_INTEGER, Principal, canonical_bytes, validate_tool_args
 from .task_session import read_descriptor
 
 MAX_TASKS = 128
@@ -139,15 +139,69 @@ def handle(broker, request):
         _verification.reset(token)
 
 
+def _fingerprint(value):
+    try:
+        return hashlib.sha256(canonical_bytes(value)).hexdigest()
+    except (TypeError, ValueError) as error:
+        raise JobError("CONFLICT", "Malformed retained verification data") from error
+
+
+def _catalog_groups(operation, artifacts, catalog):
+    """Validate the same catalog on direct reads and offline reader replies."""
+    if not isinstance(artifacts, list) or catalog != (_fingerprint(artifacts) if artifacts else None):
+        raise JobError("CONFLICT", "Retained catalog digest differs from its pages")
+    groups = {}
+    for item in artifacts:
+        if (not isinstance(item, dict) or type(item.get("size")) is not int or item["size"] < 0
+                or type(item.get("event_seq")) is not int or not 0 <= item["event_seq"] <= MAX_SAFE_INTEGER
+                or not isinstance(item.get("sha256"), str) or len(item["sha256"]) != 64):
+            raise JobError("CONFLICT", "Malformed retained evidence descriptor")
+        seal, role, rid = item.get("seal_id"), item.get("role"), item.get("reconcile_id")
+        digest = item.get("seal_sha256")
+        if (item.get("operation_id") != operation or role not in ("zip", "manifest", "seal")
+                or not isinstance(seal, str) or not isinstance(digest, str)
+                or "reconcile_id" not in item or (rid is not None and not isinstance(rid, str))
+                or item.get("artifact_id") != seal + "." + role
+                or (role == "seal" and item.get("sha256") != digest)):
+            raise JobError("CONFLICT", "Retained evidence descriptor differs from its task or seal")
+        roles = groups.setdefault((rid, seal, digest), {})
+        if role in roles:
+            raise JobError("CONFLICT", "Retained evidence role is duplicated")
+        roles[role] = item
+    for roles in groups.values():
+        if len(roles) != 3 or len({item["event_seq"] for item in roles.values()}) != 1:
+            raise JobError("CONFLICT", "Retained seal lacks a consistent set of evidence files")
+    return groups
+
+
+def _verified_tasks(snapshot):
+    # An offline reader runs in a separate process. Its claimed byte count
+    # must match its own complete inventory before overlapping routes collapse.
+    if (not isinstance(snapshot, dict) or snapshot.get("schema") != "local-hand-retained-readback/v1"
+            or not isinstance(snapshot.get("tasks"), list)):
+        raise JobError("CONFLICT", "Unsupported retained readback format")
+    total, seen = 0, set()
+    if len(snapshot["tasks"]) > MAX_TASKS:
+        raise JobError("LIMIT_EXCEEDED", "Retained reader exceeds the task budget")
+    for task in snapshot["tasks"]:
+        if (not isinstance(task, dict) or not isinstance(task.get("operation_id"), str)
+                or not task["operation_id"] or task["operation_id"] in seen):
+            raise JobError("CONFLICT", "Retained readback has an ambiguous task")
+        seen.add(task["operation_id"])
+        _catalog_groups(task["operation_id"], task.get("artifacts"), task.get("catalog_digest"))
+        total += sum(item["size"] for item in task["artifacts"])
+    if type(snapshot.get("bytes_verified")) is not int or snapshot["bytes_verified"] != total:
+        raise JobError("CONFLICT", "Retained reader byte count differs from its inventory")
+    return snapshot["tasks"]
+
+
 def merge_readbacks(snapshots):
     """Compare original results, independently of which service exposes them."""
     found = {}
     for snapshot in snapshots:
-        if snapshot.get("schema") != "local-hand-retained-readback/v1":
-            raise JobError("CONFLICT", "Unsupported retained readback format")
-        for task in snapshot["tasks"]:
+        for task in _verified_tasks(snapshot):
             operation = task["operation_id"]
-            if operation in found and found[operation] != task:
+            if operation in found and _fingerprint(found[operation]) != _fingerprint(task):
                 raise JobError("CONFLICT", "Selected read routes disagree on an original task")
             found[operation] = task
             if len(found) > MAX_TASKS:
@@ -159,7 +213,7 @@ def merge_readbacks(snapshots):
     return {"schema": "local-hand-retained-readback/v1", "tasks": tasks, "bytes_verified": total}
 
 
-def _check_catalog(task, status, artifacts, read, seal_digests):
+def _check_catalog(task, status, groups, read, seal_digests):
     """Match each advertised seal to its job or observation before reading bytes."""
     operation = task["operation_id"]
     recent = status["reconciliations"]
@@ -169,22 +223,12 @@ def _check_catalog(task, status, artifacts, read, seal_digests):
     if len(summaries) != len(recent):
         raise JobError("CONFLICT", "Duplicate reconciliation summary")
     rounds = set(summaries)
-    groups = {}
-    for item in artifacts:
-        seal, role, rid = item["seal_id"], item["role"], item["reconcile_id"]
+    for rid, _, _ in groups:
         if rid is not None:
             # Only a full recent-history window can omit an older observation.
             if rid not in summaries and len(recent) < 10:
                 raise JobError("CONFLICT", "Retained observation is absent from the job summary")
             rounds.add(rid)
-        if (item["operation_id"] != operation or role not in ("zip", "manifest", "seal")
-                or item["artifact_id"] != seal + "." + role
-                or (role == "seal" and item["sha256"] != item["seal_sha256"])):
-            raise JobError("CONFLICT", "Retained evidence descriptor differs from its task or seal")
-        roles = groups.setdefault((rid, seal, item["seal_sha256"]), {})
-        if role in roles:
-            raise JobError("CONFLICT", "Retained evidence role is duplicated")
-        roles[role] = item
 
     # Older guarded endpoints return only tasks. Keep checking their routed
     # statuses and catalog without changing the v1 readback identity.
@@ -215,9 +259,8 @@ def _check_catalog(task, status, artifacts, read, seal_digests):
         if rid in summaries and any(result[key] != summaries[rid][key] for key in ("lifecycle", "outcome")):
             raise JobError("CONFLICT", "Retained reconciliation differs from the original summary")
         include(result, rid)
-    if groups.keys() != expected or any(len(roles) != 3 for roles in groups.values()):
+    if groups.keys() != expected:
         raise JobError("CONFLICT", "Retained catalog differs from the complete seal references")
-    return groups.values()
 
 
 def collect(call, *, deadline, maximum_bytes=MAX_BYTES):
@@ -239,9 +282,6 @@ def _collect(call, *, deadline, maximum_bytes):
         if time.monotonic() >= deadline:
             raise JobError("LIMIT_EXCEEDED", "Retained response exceeded its verification deadline")
         return result
-
-    def fingerprint(value):
-        return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
     inventory = request({"action": "deployment_retention_index"})
     tasks = inventory["tasks"]
@@ -265,7 +305,7 @@ def _collect(call, *, deadline, maximum_bytes):
         if (not isinstance(status, dict) or "reconcile_id" in status
                 or any(status.get(key) != task[key] for key in ("operation_id", "request_digest"))):
             raise JobError("CONFLICT", "Client route did not return the original request")
-        status_digest = fingerprint(status)
+        status_digest = _fingerprint(status)
         artifacts, cursor, cursors, catalog = [], None, set(), None
         while True:
             try:
@@ -295,12 +335,12 @@ def _collect(call, *, deadline, maximum_bytes):
             if cursor in cursors or len(cursors) >= 16:
                 raise JobError("CONFLICT", "Retained pagination failed to advance")
             cursors.add(cursor)
-        if artifacts and catalog != fingerprint(artifacts):
-            raise JobError("CONFLICT", "Retained catalog digest differs from its pages")
+        groups = _catalog_groups(task["operation_id"], artifacts, catalog)
+        _check_catalog(task, status, groups, read, seal_digests)
         client = EvidenceClient(read, chunk_size=MAX_CHUNK)
-        for group in _check_catalog(task, status, artifacts, read, seal_digests):
+        for group in groups.values():
             client.verify_retained(group)
-        if fingerprint(read("lh_job_status", status_args)) != status_digest:
+        if _fingerprint(read("lh_job_status", status_args)) != status_digest:
             raise JobError("CONFLICT", "Original task changed during retained verification")
         result.append({**task, "status_digest": status_digest, "catalog_digest": catalog,
                        "artifacts": artifacts})

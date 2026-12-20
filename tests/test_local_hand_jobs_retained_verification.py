@@ -289,7 +289,7 @@ class RetainedReadbackTests(unittest.TestCase):
                 with self.assertRaises(JobError) as caught:
                     self.capture(altered)
                 self.assertEqual(caught.exception.code, "CONFLICT")
-                self.assertEqual(reads, ["seal"])
+                self.assertEqual(reads, [] if case in ("one sequence", "no sequence") else ["seal"])
 
     def test_readback_preserves_json_types_and_allows_partial_chunks(self):
         def partial(request):
@@ -315,6 +315,50 @@ class RetainedReadbackTests(unittest.TestCase):
                 with self.assertRaises(JobError) as caught:
                     self.capture(altered)
                 self.assertEqual(caught.exception.code, "CONFLICT")
+
+    def test_offline_readback_must_account_for_its_own_bytes_before_deduplication(self):
+        from admin.local_hand_deploy.retained_reader import reader_result
+
+        original = self.capture()
+        for case in ("zero", "missing", "bool", "float", "duplicate", "stale catalog",
+                     "missing file", "negative size", "wrong task", "duplicated role"):
+            report = copy.deepcopy(original)
+            task = report["tasks"][0]
+            items = task["artifacts"]
+            if case == "zero":
+                report["bytes_verified"] = 0
+            elif case == "missing":
+                del report["bytes_verified"]
+            elif case == "bool":
+                report["bytes_verified"] = False
+            elif case == "float":
+                report["bytes_verified"] = float(original["bytes_verified"])
+            elif case == "duplicate":
+                report["tasks"].append(task)
+                report["bytes_verified"] *= 2
+            elif case == "stale catalog":
+                task["catalog_digest"] = "0" * 64
+            else:
+                # A consistent sum and digest alone cannot establish completeness.
+                if case == "missing file":
+                    items.pop()
+                elif case == "negative size":
+                    items[1]["size"] = -1
+                elif case == "wrong task":
+                    items[0]["operation_id"] = "other"
+                else:
+                    items[1] = items[0]
+                task["catalog_digest"] = self.catalog_digest(task)
+                report["bytes_verified"] = sum(item["size"] for item in items)
+            with self.subTest(case):
+                received = reader_result(json.dumps({"result": report}).encode())
+                with self.assertRaises(JobError) as caught:
+                    retained_probe.merge_readbacks([received])
+                self.assertEqual(caught.exception.code, "CONFLICT")
+
+        with self.assertRaises(JobError):
+            retained_probe.merge_readbacks([original, dict(original, bytes_verified=0)])
+        self.assertEqual(retained_probe.merge_readbacks([original, copy.deepcopy(original)]), original)
 
     def test_result_identity_survives_new_mcp_route_without_hiding_conflicts(self):
         snapshot = self.capture()
