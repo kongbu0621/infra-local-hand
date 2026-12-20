@@ -525,7 +525,7 @@ class EvidenceClient:
             raise EvidenceError("CONFLICT", "evidence chunk digest or size mismatch")
         return data, result["total_size"]
 
-    def _seal(self, artifact: dict) -> dict:
+    def _seal(self, artifact: dict, *, raw: bytes | bytearray | None = None) -> dict:
         digest = artifact.get("seal_sha256")
         seal_id = artifact.get("seal_id")
         operation_id = artifact.get("operation_id")
@@ -535,7 +535,10 @@ class EvidenceClient:
                 or not isinstance(operation_id, str) or not operation_id
                 or reconcile_id is not None and (not isinstance(reconcile_id, str) or not reconcile_id)):
             raise EvidenceError("CONFLICT", "external seal binding is missing")
-        raw, total = self._chunk(seal_id + ".seal", digest, 0, DEFAULT_CHUNK)
+        if raw is None:
+            raw, total = self._chunk(seal_id + ".seal", digest, 0, DEFAULT_CHUNK)
+        else:
+            total = len(raw)
         if total != len(raw) or total > DEFAULT_CHUNK or _hash(raw) != digest:
             raise EvidenceError("CONFLICT", "external seal digest or size mismatch")
         seal = _decode_json(raw)
@@ -641,6 +644,42 @@ class EvidenceClient:
                         digest.update(block)
                 if read_size != member["size"] or digest.hexdigest() != member["sha256"]:
                     raise EvidenceError("CONFLICT", "archive member digest mismatch")
+
+    def verify_retained(self, files: dict) -> None:
+        """Stream one catalog group against its registered seal, without writing files."""
+        def verify_stream(item, saved=None):
+            digest = hashlib.sha256()
+            offset = 0
+            while True:
+                data, total = self._chunk(item["artifact_id"], item["sha256"], offset,
+                                          self.chunk_size, item["size"])
+                digest.update(data)
+                if saved is not None:
+                    saved.extend(data)
+                offset += len(data)
+                if offset == total:
+                    break
+            if digest.hexdigest() != item["sha256"]:
+                raise EvidenceError("CONFLICT", "Retained artifact full-byte digest differs")
+
+        # Only the bounded seal is retained. Do not trust a catalog and a
+        # matching chunk stream to certify each other.
+        if not _integer(files["seal"]["size"], DEFAULT_CHUNK):
+            raise EvidenceError("LIMIT_EXCEEDED", "External seal exceeds its byte budget")
+        raw = bytearray()
+        verify_stream(files["seal"], raw)
+        seal = self._seal(files["zip"], raw=raw)
+        for item in files.values():
+            if (not _integer(item.get("event_seq"), 2**53 - 1)
+                    or item["event_seq"] != seal["event_seq"]):
+                raise EvidenceError("CONFLICT", "Retained evidence sequence differs from the seal")
+        # _seal already verified the ZIP descriptor. Also bind the external
+        # manifest before transferring either payload.
+        manifest = next(entry for entry in seal["artifacts"] if entry["role"] == "manifest")
+        if _descriptor(manifest, 2**53 - 1) != _descriptor(files["manifest"], 2**53 - 1):
+            raise EvidenceError("CONFLICT", "Retained manifest differs from the seal")
+        verify_stream(files["zip"])
+        verify_stream(files["manifest"])
 
     def download(self, artifact: dict, writer: BoundedWriter) -> Path:
         descriptor = _descriptor(artifact, writer.max_bytes)

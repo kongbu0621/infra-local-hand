@@ -7,7 +7,6 @@ transport budget instead of consuming a user's interactive rate allowance.
 """
 from contextvars import ContextVar
 from contextlib import contextmanager, nullcontext
-import base64
 import hashlib
 import os
 from pathlib import Path
@@ -174,15 +173,18 @@ def _check_catalog(task, status, artifacts, read, seal_digests):
     for item in artifacts:
         seal, role, rid = item["seal_id"], item["role"], item["reconcile_id"]
         if rid is not None:
-            rounds.add(rid)  # A manifest may extend beyond the ten recent rounds in status.
+            # Only a full recent-history window can omit an older observation.
+            if rid not in summaries and len(recent) < 10:
+                raise JobError("CONFLICT", "Retained observation is absent from the job summary")
+            rounds.add(rid)
         if (item["operation_id"] != operation or role not in ("zip", "manifest", "seal")
                 or item["artifact_id"] != seal + "." + role
                 or (role == "seal" and item["sha256"] != item["seal_sha256"])):
             raise JobError("CONFLICT", "Retained evidence descriptor differs from its task or seal")
-        roles = groups.setdefault((rid, seal, item["seal_sha256"]), set())
+        roles = groups.setdefault((rid, seal, item["seal_sha256"]), {})
         if role in roles:
             raise JobError("CONFLICT", "Retained evidence role is duplicated")
-        roles.add(role)
+        roles[role] = item
 
     # Older guarded endpoints return only tasks. Keep checking their routed
     # statuses and catalog without changing the v1 readback identity.
@@ -195,8 +197,8 @@ def _check_catalog(task, status, artifacts, read, seal_digests):
 
     def include(result, rid):
         refs = result["seal_refs"]
-        if not isinstance(refs, list) or (result.get("evidence") == "SEALED" and not refs):
-            raise JobError("CONFLICT", "Retained status lacks its seal references")
+        if not isinstance(refs, list) or (result["evidence"] == "SEALED") != bool(refs):
+            raise JobError("CONFLICT", "Retained evidence state disagrees with its seal references")
         for ref in refs:
             key = (rid, ref["seal_id"], ref["seal_sha256"])
             if key in expected:
@@ -215,6 +217,7 @@ def _check_catalog(task, status, artifacts, read, seal_digests):
         include(result, rid)
     if groups.keys() != expected or any(len(roles) != 3 for roles in groups.values()):
         raise JobError("CONFLICT", "Retained catalog differs from the complete seal references")
+    return groups.values()
 
 
 def collect(call, *, deadline, maximum_bytes=MAX_BYTES):
@@ -226,6 +229,9 @@ def collect(call, *, deadline, maximum_bytes=MAX_BYTES):
 
 def _collect(call, *, deadline, maximum_bytes):
     """Read back every sealed byte through the selected read API, with bounds."""
+    from .evidence import MAX_CHUNK
+    from .evidence_client import EvidenceClient
+
     def request(value):
         if time.monotonic() >= deadline:
             raise JobError("LIMIT_EXCEEDED", "Retained verification exhausted its time budget")
@@ -259,6 +265,7 @@ def _collect(call, *, deadline, maximum_bytes):
         if (not isinstance(status, dict) or "reconcile_id" in status
                 or any(status.get(key) != task[key] for key in ("operation_id", "request_digest"))):
             raise JobError("CONFLICT", "Client route did not return the original request")
+        status_digest = fingerprint(status)
         artifacts, cursor, cursors, catalog = [], None, set(), None
         while True:
             try:
@@ -290,33 +297,12 @@ def _collect(call, *, deadline, maximum_bytes):
             cursors.add(cursor)
         if artifacts and catalog != fingerprint(artifacts):
             raise JobError("CONFLICT", "Retained catalog digest differs from its pages")
-        _check_catalog(task, status, artifacts, read, seal_digests)
-        for artifact in artifacts:
-            sha, offset = hashlib.sha256(), 0
-            while True:
-                chunk = read("lh_evidence_read_chunk", {"artifact_id": artifact["artifact_id"],
-                    "expected_sha256": artifact["sha256"], "offset": offset, "length": 256 * 1024})
-                try:
-                    raw = base64.b64decode(chunk["data_base64"], validate=True)
-                except (ValueError, KeyError, TypeError) as error:
-                    raise JobError("CONFLICT", "Retained evidence chunk is malformed") from error
-                if (chunk.get("artifact_id") != artifact["artifact_id"] or chunk.get("offset") != offset
-                        or chunk.get("length") != len(raw) or len(raw) > 256 * 1024
-                        or chunk.get("total_size") != artifact["size"] or chunk.get("sha256") != artifact["sha256"]
-                        or chunk.get("chunk_sha256") != hashlib.sha256(raw).hexdigest()
-                        or offset + len(raw) > artifact["size"]
-                        or chunk.get("eof") is not (offset + len(raw) == artifact["size"])):
-                    raise JobError("CONFLICT", "Retained evidence readback identity, size or digest differs")
-                sha.update(raw); offset += len(raw)
-                if chunk["eof"]:
-                    break
-                if not raw:
-                    raise JobError("CONFLICT", "Retained readback did not advance")
-            if sha.hexdigest() != artifact["sha256"]:
-                raise JobError("CONFLICT", "Retained artifact full-byte digest differs")
-        if read("lh_job_status", status_args) != status:
+        client = EvidenceClient(read, chunk_size=MAX_CHUNK)
+        for group in _check_catalog(task, status, artifacts, read, seal_digests):
+            client.verify_retained(group)
+        if fingerprint(read("lh_job_status", status_args)) != status_digest:
             raise JobError("CONFLICT", "Original task changed during retained verification")
-        result.append({**task, "status_digest": fingerprint(status), "catalog_digest": catalog,
+        result.append({**task, "status_digest": status_digest, "catalog_digest": catalog,
                        "artifacts": artifacts})
     if seal_digests is not None and seal_digests.keys() != seen:
         raise JobError("CONFLICT", "Retained task index differs from the seal inventory")

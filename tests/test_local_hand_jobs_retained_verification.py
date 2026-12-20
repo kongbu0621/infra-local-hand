@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from local_hand_jobs import cli, maintenance, retained_probe, startup
 from local_hand_jobs.broker import Broker
-from local_hand_jobs.contract import JobError
+from local_hand_jobs.contract import JobError, canonical_bytes
 from local_hand_jobs.state import StateStore
 from local_hand_jobs.policy import Policy
 from local_hand_mcp.resident import ResidentBroker
@@ -177,8 +177,6 @@ class RetainedReadbackTests(unittest.TestCase):
         self.assertEqual(self.f.callback("lh_job_status", {"operation_id": op})["outcome"], "CANCELLED")
 
     def test_retained_catalog_is_checked_across_pages_before_chunk_reads(self):
-        from local_hand_jobs.contract import canonical_bytes
-
         def paged(request):
             if request.get("tool") == "lh_evidence_manifest":
                 request = dict(request, arguments=dict(request["arguments"], page_size=1))
@@ -213,13 +211,110 @@ class RetainedReadbackTests(unittest.TestCase):
                     items[1]["operation_id"] = "other"
                 elif change == "wrong seal":
                     items[1]["seal_sha256"] = "f" * 64
-                digest = hashlib.sha256(canonical_bytes(items)).hexdigest()
+                digest = self.catalog_digest(result)
                 return dict(result, catalog_digest="0" * 64 if change == "wrong digest" else digest)
             with self.subTest(change):
                 with self.assertRaises(JobError) as caught:
                     self.capture(altered)
                 self.assertEqual(caught.exception.code, "CONFLICT")
                 self.assertFalse(chunks)
+
+    def test_status_and_catalog_cannot_reassign_the_original_seal_to_a_round(self):
+        op = self.status["operation_id"]
+        rid = "3104bbca-4406-404b-b802-806588780762"
+        self.f.callback("lh_job_reconcile", dict(operation_id=op, reconcile_id=rid,
+            expected_request_digest=self.status["request_digest"]))
+        observation = self.f.finish(op, rid)
+        self.f.store.list_seals = self.broker.list_seals
+        baseline = self.capture()
+        for case in ("swap", "legacy swap", "missing summary", "wrong evidence state"):
+            def altered(request):
+                result = self.call(request)
+                tool = request.get("tool")
+                if not tool and case == "legacy swap":
+                    return {"tasks": result["tasks"]}
+                if tool == "lh_job_status":
+                    is_round = "reconcile_id" in request["arguments"]
+                    if case.endswith("swap"):
+                        result["seal_refs"] = (self.status if is_round else observation)["seal_refs"]
+                    elif case == "missing summary" and not is_round:
+                        result["reconciliations"] = []
+                    elif case == "wrong evidence state":
+                        result["evidence"] = "STAGING"
+                if tool == "lh_evidence_manifest" and case.endswith("swap"):
+                    for item in result["artifacts"]:
+                        item["reconcile_id"] = None if item["reconcile_id"] else rid
+                    result["catalog_digest"] = self.catalog_digest(result)
+                return result
+
+            with self.subTest(case):
+                with self.assertRaises(JobError) as caught:
+                    self.capture(altered)
+                self.assertEqual(caught.exception.code, "CONFLICT")
+        self.assertEqual(self.capture(), baseline)
+
+    @staticmethod
+    def catalog_digest(page):
+        return hashlib.sha256(canonical_bytes(page["artifacts"])).hexdigest()
+
+    def test_retained_files_must_match_the_downloaded_seal_even_with_consistent_chunks(self):
+        import base64
+        bad = b"unrelated file"
+        digest = hashlib.sha256(bad).hexdigest()
+        for case in ("zip", "manifest", "one sequence", "all sequences", "no sequence"):
+            reads = []
+            def altered(request):
+                tool = request.get("tool")
+                if tool == "lh_evidence_read_chunk":
+                    reads.append(request["arguments"]["artifact_id"].rsplit(".", 1)[1])
+                if tool == "lh_evidence_read_chunk" and request["arguments"]["artifact_id"].endswith("." + case):
+                    args = request["arguments"]
+                    self.assertEqual(args["expected_sha256"], digest)
+                    return dict(artifact_id=args["artifact_id"], sha256=digest, offset=0,
+                        total_size=len(bad), length=len(bad), chunk_sha256=digest,
+                        data_base64=base64.b64encode(bad).decode("ascii"), eof=True)
+                result = self.call(request)
+                if tool == "lh_evidence_manifest":
+                    for item in result["artifacts"]:
+                        if item["role"] == case:
+                            item.update(sha256=digest, size=len(bad))
+                        if case == "all sequences" or (case == "one sequence" and item["role"] == "manifest"):
+                            item["event_seq"] += 1
+                        if case == "no sequence":
+                            del item["event_seq"]
+                    result["catalog_digest"] = self.catalog_digest(result)
+                return result
+
+            with self.subTest(case):
+                with self.assertRaises(JobError) as caught:
+                    self.capture(altered)
+                self.assertEqual(caught.exception.code, "CONFLICT")
+                self.assertEqual(reads, ["seal"])
+
+    def test_readback_preserves_json_types_and_allows_partial_chunks(self):
+        def partial(request):
+            if request.get("tool") == "lh_evidence_read_chunk":
+                request = dict(request, arguments=dict(request["arguments"], length=509))
+            return self.call(request)
+
+        self.assertEqual(self.capture(partial), self.capture())
+        for field in ("offset", "length", "total_size", "cancel_requested"):
+            statuses = []
+            def altered(request):
+                result = self.call(request)
+                if request.get("tool") == "lh_job_status":
+                    statuses.append(result)
+                    if field == "cancel_requested" and len(statuses) == 2:
+                        self.assertIs(result[field], False)
+                        result[field] = 0
+                if request.get("tool") == "lh_evidence_read_chunk" and field != "cancel_requested":
+                    result[field] = False if field == "offset" else float(result[field])
+                return result
+
+            with self.subTest(field):
+                with self.assertRaises(JobError) as caught:
+                    self.capture(altered)
+                self.assertEqual(caught.exception.code, "CONFLICT")
 
     def test_result_identity_survives_new_mcp_route_without_hiding_conflicts(self):
         snapshot = self.capture()
