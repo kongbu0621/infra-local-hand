@@ -75,6 +75,131 @@ class RetainedReadbackTests(unittest.TestCase):
     def capture(self, call=None, **kwargs):
         return retained_probe.collect(call or self.call, deadline=time.monotonic()+10, **kwargs)
 
+    def test_index_checks_stored_requests_and_parent_even_without_evidence(self):
+        from local_hand_jobs.contract import request_digest
+        op = self.status["operation_id"]
+        rid = "82307f70-ea5a-47d0-8ef8-f23c172e6f26"
+        request = self.state.get("job", op)["request"]
+        # Historical requests remain readable after expiry, including retired kinds.
+        request.update(expires_at=1, kind="ledger.test.local_a2", inputs={"runtime_ref": "original"})
+        digest = request["request_digest"] = request_digest(request)
+        observation = dict(operation_id=op, reconcile_id=rid, expected_request_digest=digest)
+        for case in ("valid", "wrong column", "changed input", "different id", "orphan",
+                     "wrong owner", "wrong round", "wrong expected digest", "wrong parent"):
+            with self.subTest(case=case):
+                path = self.f.root / (case + ".sqlite")
+                writer = StateStore(path, self.f.policy.authority_id, "synthetic-ledger", initialize=True)
+                try:
+                    job, check = dict(request), dict(observation)
+                    if case == "changed input":
+                        job["expires_at"] += 1
+                    if case == "different id":
+                        job["operation_id"] = rid
+                        job["request_digest"] = request_digest(job)
+                    if case == "wrong round":
+                        check["reconcile_id"] = op
+                    if case == "wrong expected digest":
+                        check["expected_request_digest"] = "b"*64
+                    with writer.transaction() as tx:
+                        if case != "orphan":
+                            writer.insert(tx, "job", op, op, "owner",
+                                          "b"*64 if case == "wrong column" else job["request_digest"],
+                                          job, {}, 10)
+                        writer.insert(tx, "reconcile", rid, rid if case == "wrong parent" else op,
+                                      "other" if case == "wrong owner" else "owner",
+                                      job["request_digest"], check, {}, 10)
+                finally:
+                    writer.close()
+                state = StateStore(path, self.f.policy.authority_id, "synthetic-ledger", read_only=True)
+                reader = None
+                try:
+                    reader = Broker(state, self.f.policy, integration_fixtures.Registry(), None)
+                    if case == "valid":
+                        self.assertEqual(retained_probe.index(reader), [
+                            dict(operation_id=op, principal_id="owner", request_digest=digest)])
+                    else:
+                        with self.assertRaises(JobError) as caught:
+                            retained_probe.index(reader)
+                        self.assertEqual(caught.exception.code, "CONFLICT")
+                finally:
+                    if reader is not None:
+                        reader.close()
+                    state.close()
+
+    def test_damaged_current_record_cannot_hide_registered_seals_or_change_outcome(self):
+        from local_hand_jobs.state import encoded
+        op = self.status["operation_id"]
+        rid = "6b0347b8-2190-4253-b87d-77f534d26a42"
+        self.f.callback("lh_job_reconcile", dict(operation_id=op, reconcile_id=rid,
+            expected_request_digest=self.status["request_digest"]))
+        self.f.finish(op, rid)
+        self.f.store.list_seals = self.broker.list_seals
+        baseline = self.capture()
+        self.assertEqual(len(baseline["tasks"][0]["artifacts"]), 6)
+        starts = list(self.f.manager.started)
+        for namespace, identity in (("job", op), ("reconcile", rid)):
+            events = self.f.state.events(namespace, identity)
+            original = self.state.get(namespace, identity)["record"]
+
+            def replace(record):
+                with self.f.state.transaction() as tx:
+                    tx.execute("UPDATE operations SET record_json=? WHERE namespace=? AND id=?",
+                               (encoded(record), namespace, identity))
+
+            for change in (dict(seals=[], evidence="STAGING"), dict(outcome="CANCELLED"),
+                           dict(phase="QUEUED"), dict(lifecycle="ACCEPTED"), dict(event_seq=True)):
+                with self.subTest(namespace=namespace, change=change):
+                    altered = dict(original, **change)
+                    replace(altered)
+                    try:
+                        with self.assertRaises(JobError) as caught:
+                            self.capture()
+                        self.assertEqual(caught.exception.code, "CONFLICT")
+                        self.assertEqual(self.state.get(namespace, identity)["record"], altered)
+                    finally:
+                        replace(original)
+            self.assertEqual(events, self.f.state.events(namespace, identity))
+        self.assertEqual(self.capture(), baseline)
+        self.assertEqual(self.f.manager.started, starts)
+
+    def test_consistent_but_wrong_status_replies_do_not_pass_the_inventory(self):
+        op = self.status["operation_id"]
+        rid = "6e1ea711-0c68-4285-ade8-71387be015c8"
+        self.f.callback("lh_job_reconcile", dict(operation_id=op, reconcile_id=rid,
+            expected_request_digest=self.status["request_digest"]))
+        self.f.finish(op, rid)
+        baseline = self.capture()
+        for case in ("job", "round and summary", "wrong phase", "round event", "empty proof"):
+            def altered(request):
+                result = self.call(request)
+                if request["action"] == "deployment_retention_index" and case == "empty proof":
+                    return dict(result, status_digests={})
+                if request.get("tool") == "lh_job_status":
+                    if "reconcile_id" in request["arguments"]:
+                        if case == "round and summary":
+                            result["outcome"] = "FAILED"
+                        if case == "round event":
+                            result["event_seq"] += 1
+                    elif case == "round and summary":
+                        result["reconciliations"][0]["outcome"] = "FAILED"
+                    elif case == "job":
+                        result["outcome"] = "FAILED"
+                    elif case == "wrong phase":
+                        result["phase"] = "QUEUED"
+                return result
+            with self.subTest(case=case):
+                with self.assertRaises(JobError) as raised:
+                    self.capture(altered)
+                self.assertEqual(raised.exception.code, "CONFLICT")
+
+        for fields in (("tasks",), ("tasks", "seal_digests")):
+            def older(request):
+                result = self.call(request)
+                if request["action"] == "deployment_retention_index":
+                    return {key: result[key] for key in fields}
+                return result
+            self.assertEqual(self.capture(older), baseline)
+
     def test_exact_full_byte_readback_does_not_execute_or_write_original_ledger(self):
         snapshot = self.capture()
         self.assertEqual(1, len(snapshot["tasks"]))
@@ -432,6 +557,7 @@ class RetainedReadbackTests(unittest.TestCase):
                 return nullcontext(self)
             def execute(self, *_): return self
             def fetchall(self): return []
+            def __iter__(self): return iter(())
             def close(self): closed.append("state")
         reader = SimpleNamespace(read_only=True, state=EmptyState(), policy=self.f.policy,
             close=lambda: closed.append("reader"),

@@ -14,8 +14,9 @@ from pathlib import Path
 import time
 
 from .contract import (DIGEST_PATTERN, UUID4_PATTERN, UUID_PATTERN, JobError, MAX_SAFE_INTEGER,
-                       Principal, canonical_bytes, validate_tool_args)
+                       Principal, canonical_bytes, validate_submit, validate_tool_args)
 from .evidence import DEFAULT_CHUNK, MAX_CHUNK
+from .state import decode_object, initial_status
 from .task_session import read_descriptor
 
 MAX_TASKS = 128
@@ -66,6 +67,90 @@ def _inventory(broker):
         return _index(broker, temporary)
 
 
+def _check_request(row, jobs):
+    """Check the saved input, not just two projections of operations.digest."""
+    operation = row["parent"]
+    if jobs.get(operation) != (row["principal"], row["digest"]):
+        raise JobError("CONFLICT", "Retained operation differs from its original job")
+    if row["namespace"] == "job":
+        # Validate the v1 bytes without re-admitting an expired or retired job.
+        try:
+            request = validate_submit(row["request"])
+        except JobError as error:
+            raise JobError("CONFLICT", "Invalid retained job request") from error
+        if (row["id"] != operation or request["operation_id"] != operation
+                or request["request_digest"] != row["digest"]):
+            raise JobError("CONFLICT", "Retained request identity differs from its job")
+    elif (row["namespace"] != "reconcile" or not _matches(row["id"], UUID4_PATTERN)
+          or row["request"] != {"operation_id": operation, "reconcile_id": row["id"],
+                                "expected_request_digest": row["digest"]}):
+        raise JobError("CONFLICT", "Invalid retained reconciliation request")
+
+
+def _check_history(reader, tx, rows):
+    """Compare the mutable status with the append-only events in one read snapshot."""
+    jobs = {op: (owner, digest) for op, owner, digest in rows}
+    # Broker.list_seals allows at most 1,000 operations per original job.
+    limit = len(jobs) * 1000
+    identities = tx.execute("SELECT namespace,id FROM operations ORDER BY rowid LIMIT ?", (limit + 1,)).fetchall()
+    if len(identities) > limit:
+        if not jobs:
+            raise JobError("CONFLICT", "Retained observation has no original job")
+        raise JobError("LIMIT_EXCEEDED", "Retained observation inventory exceeds its budget")
+
+    # One ordered scan, retaining only status fields and a digest of each
+    # registration. Neither complete execution logs nor evidence bytes accumulate.
+    history = {tuple(key): None for key in identities}
+    for namespace, identity, seq, kind, raw in tx.execute(
+            "SELECT namespace,id,seq,kind,data_json FROM events ORDER BY seq"):
+        key = (namespace, identity)
+        if key not in history:
+            raise JobError("CONFLICT", "Retained event has no operation")
+        status = history[key]
+        if status is None:
+            if kind != "ACCEPTED":
+                raise JobError("CONFLICT", "Retained operation has no acceptance event")
+            status = history[key] = initial_status()
+            status["seals"] = _fingerprint([])
+        try:
+            changes = decode_object(raw)
+        except (ValueError, TypeError, RecursionError) as error:
+            raise JobError("CONFLICT", "Invalid retained event") from error
+        for field in ("lifecycle", "phase", "outcome", "evidence"):
+            if field in changes:
+                status[field] = changes[field]
+        if kind == "EVIDENCE_SEALED":
+            if changes.get("evidence") != "SEALED" or not changes.get("seals"):
+                raise JobError("CONFLICT", "Incomplete retained seal registration")
+            status["seals"] = _fingerprint(changes["seals"])
+        status["event_seq"] = seq
+
+    headers = {}
+    observations = {op: [] for op in jobs}
+    for (namespace, identity), expected in history.items():
+        row = reader.state.get(namespace, identity, tx)
+        _check_request(row, jobs)
+        record = row["record"]
+        if (expected is None or type(record.get("event_seq")) is not int
+                or any(record.get(k) != v for k, v in expected.items() if k != "seals")
+                or _fingerprint(record.get("seals", [])) != expected["seals"]):
+            raise JobError("CONFLICT", "Retained status differs from its durable events")
+        view = reader._view(row)
+        if namespace == "job":
+            headers[identity] = _fingerprint(view)
+        else:
+            observations[row["parent"]].append((identity, bool(view["seal_refs"]), _fingerprint(view)))
+
+    # Broker.status exposes the ten latest observations in insertion order.
+    # Older sealed observations remain addressable through the catalog.
+    digests = {}
+    for op, rounds in observations.items():
+        recent = [rid for rid, _, _ in rounds[-10:]]
+        visible = {rid: digest for rid, sealed, digest in rounds if sealed or rid in recent}
+        digests[op] = _fingerprint([headers[op], recent, visible])
+    return digests
+
+
 def _index(broker, temporary):
     readers = [getattr(broker, "retained", broker)]
     readers.extend(getattr(broker, "verification_readers", ()))
@@ -105,22 +190,24 @@ def _index(broker, temporary):
         with reader.state.transaction() as tx:
             rows = tx.execute("SELECT id,principal,digest FROM operations WHERE namespace='job' ORDER BY id LIMIT ?",
                               (MAX_TASKS + 1,)).fetchall()
-        if len(rows) > MAX_TASKS:
-            raise JobError("LIMIT_EXCEEDED", "Retained ledger exceeds its fixed task bound")
+            if len(rows) > MAX_TASKS:
+                raise JobError("LIMIT_EXCEEDED", "Retained ledger exceeds its fixed task bound")
+            statuses = _check_history(reader, tx, rows)
         for operation, principal, request_digest in rows:
             key = {"operation_id": operation, "principal_id": principal, "request_digest": request_digest}
             # The public status summarizes only the last ten observations.
             # Bind the full registered set independently of published files.
             digest = _seal_digest((ref["seal_id"], ref["seal_sha256"])
                                   for ref in reader.list_seals(operation))
-            route = (reader.policy.broker_root, key, digest)
+            route = (reader.policy.broker_root, key, digest, statuses[operation])
             if operation in found and found[operation] != route:
                 raise JobError("CONFLICT", "Retained task identity has conflicting ledger routes")
             found[operation] = route
             if len(found) > MAX_TASKS:
                 raise JobError("LIMIT_EXCEEDED", "Combined retained task index exceeds its fixed bound")
     return {"tasks": [found[key][1] for key in sorted(found)],
-            "seal_digests": {key: route[2] for key, route in found.items()}}
+            "seal_digests": {key: route[2] for key, route in found.items()},
+            "status_digests": {key: route[3] for key, route in found.items()}}
 
 
 def handle(broker, request):
@@ -237,7 +324,7 @@ def merge_readbacks(snapshots):
     return {"schema": "local-hand-retained-readback/v1", "tasks": tasks, "bytes_verified": total}
 
 
-def _check_catalog(task, status, groups, read, seal_digests):
+def _check_catalog(task, status, groups, read, seal_digests, status_digests):
     """Match each advertised seal to its job or observation before reading bytes."""
     operation = task["operation_id"]
     recent = status["reconciliations"]
@@ -274,6 +361,7 @@ def _check_catalog(task, status, groups, read, seal_digests):
             expected.add(key)
 
     include(status, None)
+    visible = {}
     for rid in sorted(rounds):
         result = read("lh_job_status", {"operation_id": operation, "reconcile_id": rid})
         if (not isinstance(result, dict) or result.get("operation_id") != operation
@@ -283,6 +371,11 @@ def _check_catalog(task, status, groups, read, seal_digests):
         if rid in summaries and any(result[key] != summaries[rid][key] for key in ("lifecycle", "outcome")):
             raise JobError("CONFLICT", "Retained reconciliation differs from the original summary")
         include(result, rid)
+        visible[rid] = _fingerprint(result)
+    if status_digests is not None:
+        header = _fingerprint({k: v for k, v in status.items() if k != "reconciliations"})
+        if _fingerprint([header, list(summaries), visible]) != status_digests[operation]:
+            raise JobError("CONFLICT", "Retained status differs from the original ledger")
     if groups.keys() != expected:
         raise JobError("CONFLICT", "Retained catalog differs from the complete seal references")
 
@@ -309,6 +402,9 @@ def _collect(call, *, deadline, maximum_bytes):
     inventory = request({"action": "deployment_retention_index"})
     tasks = inventory["tasks"]
     seal_digests = inventory.get("seal_digests")
+    status_digests = inventory.get("status_digests")
+    if "status_digests" in inventory and (not isinstance(status_digests, dict) or seal_digests is None):
+        raise JobError("CONFLICT", "Invalid retained status inventory")
     if "seal_digests" in inventory and not isinstance(seal_digests, dict):
         raise JobError("CONFLICT", "Invalid retained seal inventory")
     if not isinstance(tasks, list) or len(tasks) > MAX_TASKS:
@@ -359,7 +455,7 @@ def _collect(call, *, deadline, maximum_bytes):
                 raise JobError("CONFLICT", "Retained pagination failed to advance")
             cursors.add(cursor)
         groups = _catalog_groups(task["operation_id"], artifacts, catalog)
-        _check_catalog(task, status, groups, read, seal_digests)
+        _check_catalog(task, status, groups, read, seal_digests, status_digests)
         client = EvidenceClient(read, chunk_size=MAX_CHUNK)
         for group in groups.values():
             client.verify_retained(group)
@@ -369,6 +465,8 @@ def _collect(call, *, deadline, maximum_bytes):
                        "artifacts": artifacts})
     if seal_digests is not None and seal_digests.keys() != seen:
         raise JobError("CONFLICT", "Retained task index differs from the seal inventory")
+    if status_digests is not None and status_digests.keys() != seen:
+        raise JobError("CONFLICT", "Retained task index differs from the status inventory")
     if request({"action": "deployment_retention_index"}) != inventory:
         raise JobError("CONFLICT", "Retained task routes changed during verification")
     return {"schema": "local-hand-retained-readback/v1", "tasks": result, "bytes_verified": total}
