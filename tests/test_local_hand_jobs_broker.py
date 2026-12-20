@@ -1232,6 +1232,50 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual("CANCELLED", self.broker.status(self.request["operation_id"], self.owner, identity)["outcome"])
         self.assertCode("RESOURCE_BUSY", lambda: self.broker.call("lh_job_submit", self.make_request(), self.owner))
 
+    def test_late_publication_proof_resolves_only_the_current_supervision_gap(self):
+        for effects in (True, False):
+            with self.subTest(effects=effects), ExitStack() as cleanup:
+                root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+                state = StateStore(root / "ledger.sqlite", "authority", "ledger", initialize=True)
+                cleanup.callback(state.close)
+                runner = SupervisorFixture()
+                broker = Broker(state, self.policy, RegistryFixture(), runner, SimpleNamespace(root=root))
+                cleanup.callback(broker.close)
+                request = self.make_request()
+                op = request["operation_id"]
+                broker.submit(request, self.owner)
+                broker.tick()
+                runner.finish(runner.starts[0][1])
+                broker.tick()
+                broker.tick()
+                runner.finish(runner.starts[1][1], effects_checked=effects, collectors_stopped=True,
+                    writers_stopped=True, result=dict(business_started=True,
+                        evidence_snapshot=dict(root=str(root / "raw"), members=[])))
+                broker.tick()
+                broker.tick()
+                _, execution, plan = runner.starts[-1]
+                self.assertEqual(plan["phase"], "evidence")
+                runner.proofs[execution] = {"state": "UNKNOWN"}
+                broker.tick()
+                pending = broker.status(op, self.owner)
+                self.assertEqual(pending["evidence"], "DURABILITY_UNKNOWN")
+                self.assertTrue(pending["gaps"])
+                history = state.events("job", op)
+                self.assertEqual(history[-1]["kind"], "EXECUTION_UNCERTAIN")
+                frozen = plan["evidence_snapshot"]
+                runner.finish(execution, collectors_stopped=True, writers_stopped=True,
+                    result=dict(seal_record=dict(operation_id=op, seal_id=str(uuid.uuid4()),
+                        seal_sha256="a" * 64, event_seq=frozen["event_seq"],
+                        bindings=frozen["bindings"], complete=True)))
+                broker.tick()
+                sealed = broker.status(op, self.owner)
+                self.assertEqual(sealed["evidence"], "SEALED")
+                self.assertEqual(sealed["outcome"], "SUCCEEDED" if effects else "UNKNOWN")
+                self.assertEqual(sealed["lifecycle"], "TERMINAL" if effects else "RECONCILE_REQUIRED")
+                self.assertEqual(state.events("job", op)[:len(history)], history)
+                self.assertEqual(len(runner.starts), 3)
+                self.assertEqual(sealed["gaps"], [] if effects else ["Side effects require independent reconciliation"])
+
     def test_verified_business_result_survives_helper_failure_and_late_cancel(self):
         for outcome, helper_exit, cancel in (("SUCCEEDED", 1, False), ("FAILED", 0, False),
                                               ("SUCCEEDED", 1, True), ("SUCCEEDED", 0, True)):

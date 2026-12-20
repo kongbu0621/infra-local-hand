@@ -62,6 +62,7 @@ def phase_plan(row, phase, grant, *, allocation=None, observation=None, parent=N
 
 
 REPORT_DURABILITY_GAP = "Verified business result retained; helper exit leaves report durability unresolved"
+BUSINESS_EFFECTS_GAP = "Side effects require independent reconciliation"
 
 
 SCOPES = {
@@ -1193,8 +1194,13 @@ class Broker:
                         "exit_proof": thaw(proof),
                         "gaps": [gap]})
                     return
+                # The earlier supervisor uncertainty stays in the event history.
+                # Proof of publication resolves it, but cannot verify business effects.
+                unresolved = record["business_outcome"] == "UNKNOWN"
+                changes["gaps"] = [BUSINESS_EFFECTS_GAP] if unresolved else []
                 self.state.update(tx, namespace, identity, "EVIDENCE_HELPER_EXIT", {
-                    "phase": "EXITED", "lifecycle": "RECONCILE_REQUIRED" if record["business_outcome"] == "UNKNOWN" else "TERMINAL", "outcome": record["business_outcome"],
+                    "phase": "EXITED", "lifecycle": "RECONCILE_REQUIRED" if unresolved else "TERMINAL",
+                    "outcome": record["business_outcome"],
                     "exit_proof": thaw(proof)})
                 self.state.update(tx, namespace, identity, "EVIDENCE_SEALED", changes)
                 original = record.get("business_exit_proof", {})
@@ -1248,7 +1254,7 @@ class Broker:
                 "side_effects": result.get("side_effects", "CHECKED" if effects_checked else "UNOBSERVED"),
                 "gaps": ([REPORT_DURABILITY_GAP]
                          if publication_uncertain else [] if effects_checked else
-                         ["Side effects require independent reconciliation"])})
+                         [BUSINESS_EFFECTS_GAP])})
             if will_seal:
                 updated = self.state.get(namespace, identity, tx)["record"]
                 proof_fields = {"execution_id": record["handles"][record["phase"].lower()]["execution_id"],
