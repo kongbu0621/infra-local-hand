@@ -83,7 +83,7 @@ MCP 客户端应读取已安装服务暴露的工具 schema；源码中的当前
 `local-hand-archive` is an optional Linux caller-side consumer of Artifact Ledger.
 Use the original job's `lh_job_status` result with `lifecycle=TERMINAL`,
 `phase=EXITED`, `outcome=SUCCEEDED`, `evidence=SEALED` and exactly one seal
-reference. The archive retains the exact
+reference containing only `seal_id` and `seal_sha256`. The archive retains the exact
 ZIP, external manifest, seal, original status response and source information.
 For `workspace.edit`, the ZIP includes the patch, before/after bytes and fixed
 validation output. Nothing in the bundle is executed or applied.
@@ -93,7 +93,9 @@ A reconciliation has its own outcome and seal. Query the job without
 for a reconciliation is rejected before staging. The same check runs on
 resume, read-back and recovery checkpoint verification. If an older build
 archived a reconciliation as a job, keep the store intact and check the
-original job record separately. The consumer does not rewrite the archive.
+original job record separately. You can still read or resume a valid job in
+the same store. A recovery checkpoint covers the entire store and fails if
+it contains a misclassified reconciliation. The consumer does not rewrite it.
 
 Install a verified `infra-artifact-ledger` wheel alongside this package in an
 independent Python 3.12 environment. This integration uses the public

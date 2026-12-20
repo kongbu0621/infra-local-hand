@@ -84,6 +84,143 @@ class RetainedReadbackTests(unittest.TestCase):
         self.assertEqual(self.events, self.f.state.events("job", self.status["operation_id"]))
         self.assertEqual(self.starts, self.f.manager.started)
 
+    def test_original_status_and_each_seal_must_survive_mixed_readback(self):
+        op = self.status["operation_id"]
+        rid = "6adca24c-ba09-44ad-8118-bb15f8fcee72"
+        self.f.callback("lh_job_reconcile", dict(operation_id=op, reconcile_id=rid,
+            expected_request_digest=self.status["request_digest"]))
+        observation = self.f.finish(op, rid)
+        self.assertEqual(observation["request_digest"], self.status["request_digest"])
+        starts = list(self.f.manager.started)
+        baseline = self.capture()
+        self.assertEqual(len(baseline["tasks"][0]["artifacts"]), 6)
+
+        def swapped(request):
+            if request.get("tool") == "lh_job_status" and "reconcile_id" not in request["arguments"]:
+                return observation
+            return self.call(request)
+
+        with self.subTest("same task and digest, wrong status"), self.assertRaises(JobError):
+            self.capture(swapped)
+        def inconsistent(request):
+            result = self.call(request)
+            if request.get("tool") == "lh_job_status" and request["arguments"].get("reconcile_id") == rid:
+                return dict(result, outcome="FAILED")
+            return result
+
+        with self.assertRaisesRegex(JobError, "original summary"):
+            self.capture(inconsistent)
+        for label, status in (("job", self.status), ("observation", observation)):
+            # This standalone evidence reader enumerates published directories.
+            # Only one of the two real seals is available during each read.
+            directory = self.f.store.root / status["seal_refs"][0]["seal_id"]
+            missing = self.f.root / "offline"
+            directory.rename(missing)
+            try:
+                with self.subTest(label), self.assertRaises(JobError):
+                    self.capture()
+            finally:
+                missing.rename(directory)
+        self.assertEqual(self.capture(), baseline)
+        self.assertEqual(self.f.manager.started, starts)
+
+    def test_inventory_includes_seals_older_than_the_recent_status_summary(self):
+        op = self.status["operation_id"]
+        for i in range(11):
+            rid = f"6adca24c-ba09-44ad-8118-{i:012d}"
+            self.f.callback("lh_job_reconcile", dict(operation_id=op, reconcile_id=rid,
+                expected_request_digest=self.status["request_digest"]))
+            result = self.f.finish(op, rid)
+            if not i:
+                first = result
+        summary = self.f.callback("lh_job_status", {"operation_id": op})["reconciliations"]
+        self.assertEqual(len(summary), 10)
+        self.assertNotIn(first["reconcile_id"], [row["reconcile_id"] for row in summary])
+        baseline = self.capture()
+        self.assertEqual(len(baseline["tasks"][0]["artifacts"]), 36)
+        directory = self.f.store.root / first["seal_refs"][0]["seal_id"]
+        missing = self.f.root / "offline"
+        directory.rename(missing)
+        try:
+            with self.assertRaisesRegex(JobError, "registered seals"):
+                self.capture()
+        finally:
+            missing.rename(directory)
+        self.assertEqual(self.capture(), baseline)
+
+    def test_cancelled_job_without_a_seal_can_retain_only_observation_evidence(self):
+        request = self.f.client.reserve_job("second", kind="host.inspect", profile_ref="fixture", inputs={})["request"]
+        self.f.callback("lh_job_submit", request)
+        op = request["operation_id"]
+        args = dict(operation_id=op, expected_request_digest=request["request_digest"])
+        job = self.f.callback("lh_job_cancel", dict(args, target={"kind": "job"}))
+        self.assertEqual(job["outcome"], "CANCELLED")
+        self.assertEqual(job["seal_refs"], [])
+
+        def artifacts(snapshot):
+            return next(row["artifacts"] for row in snapshot["tasks"] if row["operation_id"] == op)
+
+        self.assertEqual(artifacts(self.capture()), [])
+        rid = "b0ab89bb-0adc-45b1-a65f-0cd2be0ef1f8"
+        self.f.callback("lh_job_reconcile", dict(args, reconcile_id=rid))
+        self.f.finish(op, rid)
+        baseline = self.capture()
+        self.assertEqual([item["reconcile_id"] for item in artifacts(baseline)], [rid] * 3)
+
+        def legacy(request):
+            result = self.call(request)
+            if request["action"] == "deployment_retention_index":
+                return {"tasks": result["tasks"]}
+            return result
+
+        self.assertEqual(self.capture(legacy), baseline)
+        self.assertEqual(self.f.callback("lh_job_status", {"operation_id": op})["outcome"], "CANCELLED")
+
+    def test_retained_catalog_is_checked_across_pages_before_chunk_reads(self):
+        from local_hand_jobs.contract import canonical_bytes
+
+        def paged(request):
+            if request.get("tool") == "lh_evidence_manifest":
+                request = dict(request, arguments=dict(request["arguments"], page_size=1))
+            return self.call(request)
+
+        self.assertEqual(self.capture(paged), self.capture())
+
+        def omitted(request):
+            result = self.call(request)
+            if request["action"] == "deployment_retention_index":
+                return dict(result, tasks=[])
+            return result
+
+        with self.assertRaisesRegex(JobError, "seal inventory"):
+            self.capture(omitted)
+        for change in ("empty", "missing", "duplicate", "other task", "wrong seal", "wrong digest"):
+            chunks = []
+            def altered(request):
+                if request.get("tool") == "lh_evidence_read_chunk":
+                    chunks.append(request)
+                result = self.call(request)
+                if request.get("tool") != "lh_evidence_manifest":
+                    return result
+                items = result["artifacts"]
+                if change == "empty":
+                    items.clear()
+                elif change == "missing":
+                    items.pop()
+                elif change == "duplicate":
+                    items[1] = items[0]
+                elif change == "other task":
+                    items[1]["operation_id"] = "other"
+                elif change == "wrong seal":
+                    items[1]["seal_sha256"] = "f" * 64
+                digest = hashlib.sha256(canonical_bytes(items)).hexdigest()
+                return dict(result, catalog_digest="0" * 64 if change == "wrong digest" else digest)
+            with self.subTest(change):
+                with self.assertRaises(JobError) as caught:
+                    self.capture(altered)
+                self.assertEqual(caught.exception.code, "CONFLICT")
+                self.assertFalse(chunks)
+
     def test_result_identity_survives_new_mcp_route_without_hiding_conflicts(self):
         snapshot = self.capture()
         # The first MCP may replace a stopped-manager reader or expose the

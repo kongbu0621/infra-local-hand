@@ -94,6 +94,17 @@ class LocalBundleTests(BundleFixture, unittest.TestCase):
                     source(bundle, descriptor, **fields)
                 self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
+    def test_seal_reference_fields_cannot_supply_verifier_arguments(self):
+        reference = {key: self.descriptor[key] for key in ("seal_id", "seal_sha256")}
+        for extra in ({"operation_id": OP}, {"reconcile_id": None}, {"maximum": 1024}):
+            status = dict(operation_id=OP, request_digest="a" * 64, lifecycle="TERMINAL",
+                phase="EXITED", outcome="SUCCEEDED", evidence="SEALED", seal_refs=[dict(reference, **extra)])
+            raw = consumer._json(status)
+            with self.subTest(extra):
+                with self.assertRaises(consumer.ArchiveError) as caught:
+                    consumer._source({**self.raw, "status.json": raw}, "test:local-hand", consumer._sha(raw))
+                self.assertEqual(caught.exception.code, "INVALID_INPUT")
+
     def test_wrong_operation_and_expansion_budget_rejected(self):
         with self.assertRaises(EvidenceError):
             verify_local_bundle(*[self.raw[n] for n in ("evidence.zip", "evidence.manifest", "evidence.seal")],

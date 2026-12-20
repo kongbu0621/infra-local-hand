@@ -279,8 +279,10 @@ def _status(raw, expected_sha256):
     refs = value.get("seal_refs")
     if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict):
         _fail("Exactly one trusted seal reference is required")
-    _identity(refs[0].get("seal_id"))
-    _digest(refs[0].get("seal_sha256"))
+    if set(refs[0]) != {"seal_id", "seal_sha256"}:
+        _fail("Expected only seal_id and seal_sha256 in the seal reference", "INVALID_INPUT")
+    _identity(refs[0]["seal_id"])
+    _digest(refs[0]["seal_sha256"])
     return value
 
 
@@ -289,7 +291,8 @@ def _source(files, producer, status_sha256):
     status = _status(files["status.json"], status_sha256)
     seal = status["seal_refs"][0]
     manifest = verify_local_bundle(files["evidence.zip"], files["evidence.manifest"],
-        files["evidence.seal"], operation_id=status["operation_id"], **seal)
+        files["evidence.seal"], operation_id=status["operation_id"],
+        seal_id=seal["seal_id"], seal_sha256=seal["seal_sha256"])
     # The verified manifest also binds the seal's reconciliation identity.
     if manifest.get("reconcile_id") is not None:
         _fail("Reconciliation evidence cannot be archived as a job result", "INVALID_INPUT")

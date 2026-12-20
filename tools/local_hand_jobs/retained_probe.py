@@ -51,7 +51,15 @@ def owned_readers():
             raise failure
 
 
+def _seal_digest(pairs):
+    return hashlib.sha256(canonical_bytes(sorted(pairs))).hexdigest()
+
+
 def index(broker):
+    return _inventory(broker)["tasks"]
+
+
+def _inventory(broker):
     with getattr(broker, "fence", nullcontext()), owned_readers() as temporary:
         return _index(broker, temporary)
 
@@ -99,18 +107,23 @@ def _index(broker, temporary):
             raise JobError("LIMIT_EXCEEDED", "Retained ledger exceeds its fixed task bound")
         for operation, principal, request_digest in rows:
             key = {"operation_id": operation, "principal_id": principal, "request_digest": request_digest}
-            route = (reader.policy.broker_root, key)
+            # The public status summarizes only the last ten observations.
+            # Bind the full registered set independently of published files.
+            digest = _seal_digest((ref["seal_id"], ref["seal_sha256"])
+                                  for ref in reader.list_seals(operation))
+            route = (reader.policy.broker_root, key, digest)
             if operation in found and found[operation] != route:
                 raise JobError("CONFLICT", "Retained task identity has conflicting ledger routes")
             found[operation] = route
             if len(found) > MAX_TASKS:
                 raise JobError("LIMIT_EXCEEDED", "Combined retained task index exceeds its fixed bound")
-    return [found[key][1] for key in sorted(found)]
+    return {"tasks": [found[key][1] for key in sorted(found)],
+            "seal_digests": {key: route[2] for key, route in found.items()}}
 
 
 def handle(broker, request):
     if request == {"action": "deployment_retention_index"}:
-        return {"tasks": index(broker)}
+        return _inventory(broker)
     if (not isinstance(request, dict) or set(request) != {"action", "tool", "arguments", "principal_id"}
             or request["action"] != "deployment_retention_read"
             or request["tool"] not in {"lh_job_status", "lh_evidence_manifest", "lh_evidence_read_chunk"}
@@ -147,6 +160,63 @@ def merge_readbacks(snapshots):
     return {"schema": "local-hand-retained-readback/v1", "tasks": tasks, "bytes_verified": total}
 
 
+def _check_catalog(task, status, artifacts, read, seal_digests):
+    """Match each advertised seal to its job or observation before reading bytes."""
+    operation = task["operation_id"]
+    recent = status["reconciliations"]
+    if not isinstance(recent, list) or len(recent) > 10:
+        raise JobError("CONFLICT", "Invalid recent reconciliation summary")
+    summaries = {item["reconcile_id"]: item for item in recent}
+    if len(summaries) != len(recent):
+        raise JobError("CONFLICT", "Duplicate reconciliation summary")
+    rounds = set(summaries)
+    groups = {}
+    for item in artifacts:
+        seal, role, rid = item["seal_id"], item["role"], item["reconcile_id"]
+        if rid is not None:
+            rounds.add(rid)  # A manifest may extend beyond the ten recent rounds in status.
+        if (item["operation_id"] != operation or role not in ("zip", "manifest", "seal")
+                or item["artifact_id"] != seal + "." + role
+                or (role == "seal" and item["sha256"] != item["seal_sha256"])):
+            raise JobError("CONFLICT", "Retained evidence descriptor differs from its task or seal")
+        roles = groups.setdefault((rid, seal, item["seal_sha256"]), set())
+        if role in roles:
+            raise JobError("CONFLICT", "Retained evidence role is duplicated")
+        roles.add(role)
+
+    # Older guarded endpoints return only tasks. Keep checking their routed
+    # statuses and catalog without changing the v1 readback identity.
+    if seal_digests is not None:
+        digest = _seal_digest((seal, sha) for _, seal, sha in groups)
+        if digest != seal_digests[operation]:
+            raise JobError("CONFLICT", "Retained catalog differs from the registered seals")
+
+    expected = set()
+
+    def include(result, rid):
+        refs = result["seal_refs"]
+        if not isinstance(refs, list) or (result.get("evidence") == "SEALED" and not refs):
+            raise JobError("CONFLICT", "Retained status lacks its seal references")
+        for ref in refs:
+            key = (rid, ref["seal_id"], ref["seal_sha256"])
+            if key in expected:
+                raise JobError("CONFLICT", "Retained seal reference is duplicated")
+            expected.add(key)
+
+    include(status, None)
+    for rid in sorted(rounds):
+        result = read("lh_job_status", {"operation_id": operation, "reconcile_id": rid})
+        if (not isinstance(result, dict) or result.get("operation_id") != operation
+                or result.get("request_digest") != task["request_digest"]
+                or result.get("reconcile_id") != rid):
+            raise JobError("CONFLICT", "Retained reconciliation identity changed")
+        if rid in summaries and any(result[key] != summaries[rid][key] for key in ("lifecycle", "outcome")):
+            raise JobError("CONFLICT", "Retained reconciliation differs from the original summary")
+        include(result, rid)
+    if groups.keys() != expected or any(len(roles) != 3 for roles in groups.values()):
+        raise JobError("CONFLICT", "Retained catalog differs from the complete seal references")
+
+
 def collect(call, *, deadline, maximum_bytes=MAX_BYTES):
     try:
         return _collect(call, deadline=deadline, maximum_bytes=maximum_bytes)
@@ -167,7 +237,11 @@ def _collect(call, *, deadline, maximum_bytes):
     def fingerprint(value):
         return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
-    tasks = request({"action": "deployment_retention_index"})["tasks"]
+    inventory = request({"action": "deployment_retention_index"})
+    tasks = inventory["tasks"]
+    seal_digests = inventory.get("seal_digests")
+    if "seal_digests" in inventory and not isinstance(seal_digests, dict):
+        raise JobError("CONFLICT", "Invalid retained seal inventory")
     if not isinstance(tasks, list) or len(tasks) > MAX_TASKS:
         raise JobError("LIMIT_EXCEEDED", "Retained task index exceeds its fixed bound")
     result, total, artifact_count = [], 0, 0
@@ -182,7 +256,8 @@ def _collect(call, *, deadline, maximum_bytes):
                             "principal_id": task["principal_id"], "arguments": arguments})
         status_args = {"operation_id": task["operation_id"]}
         status = read("lh_job_status", status_args)
-        if any(status.get(key) != task[key] for key in ("operation_id", "request_digest")):
+        if (not isinstance(status, dict) or "reconcile_id" in status
+                or any(status.get(key) != task[key] for key in ("operation_id", "request_digest"))):
             raise JobError("CONFLICT", "Client route did not return the original request")
         artifacts, cursor, cursors, catalog = [], None, set(), None
         while True:
@@ -192,10 +267,15 @@ def _collect(call, *, deadline, maximum_bytes):
                 if error.code != "NOT_SEALED" or cursor is not None or status.get("seal_refs") or status.get("evidence") == "SEALED":
                     raise
                 break
-            if page.get("operation_id") != task["operation_id"] or (catalog is not None and catalog != page.get("catalog_digest")):
+            if (not isinstance(page, dict) or page.get("operation_id") != task["operation_id"]
+                    or not isinstance(page.get("catalog_digest"), str)
+                    or not isinstance(page.get("artifacts"), list) or not page["artifacts"]
+                    or (catalog is not None and catalog != page["catalog_digest"])):
                 raise JobError("CONFLICT", "Retained artifact catalog changed during pagination")
             catalog = page["catalog_digest"]
             for item in page["artifacts"]:
+                if not isinstance(item, dict):
+                    raise JobError("CONFLICT", "Malformed retained evidence descriptor")
                 artifact_count += 1
                 if (artifact_count > 1024 or type(item.get("size")) is not int or item["size"] < 0
                         or item["size"] > maximum_bytes - total):
@@ -208,6 +288,9 @@ def _collect(call, *, deadline, maximum_bytes):
             if cursor in cursors or len(cursors) >= 16:
                 raise JobError("CONFLICT", "Retained pagination failed to advance")
             cursors.add(cursor)
+        if artifacts and catalog != fingerprint(artifacts):
+            raise JobError("CONFLICT", "Retained catalog digest differs from its pages")
+        _check_catalog(task, status, artifacts, read, seal_digests)
         for artifact in artifacts:
             sha, offset = hashlib.sha256(), 0
             while True:
@@ -235,6 +318,8 @@ def _collect(call, *, deadline, maximum_bytes):
             raise JobError("CONFLICT", "Original task changed during retained verification")
         result.append({**task, "status_digest": fingerprint(status), "catalog_digest": catalog,
                        "artifacts": artifacts})
-    if request({"action": "deployment_retention_index"})["tasks"] != tasks:
+    if seal_digests is not None and seal_digests.keys() != seen:
+        raise JobError("CONFLICT", "Retained task index differs from the seal inventory")
+    if request({"action": "deployment_retention_index"}) != inventory:
         raise JobError("CONFLICT", "Retained task routes changed during verification")
     return {"schema": "local-hand-retained-readback/v1", "tasks": result, "bytes_verified": total}
