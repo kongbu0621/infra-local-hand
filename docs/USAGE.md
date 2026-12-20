@@ -104,6 +104,19 @@ by its execution ID and compares its JSON values and types with the recorded
 result. A later helper reporting error can coexist with a verified business
 success. A missing launch receipt alone does not invalidate that proof.
 
+The status exit proof, when present, describes the later seal publication.
+Its exit code must be zero if reported. The archive checks the recorded
+start flags and compares any side-effect observations with the business exit.
+
+For `ledger.prepare`, the broker checks catalog eligibility before committing
+the seal and exposing a prepared reference. Conflicting preparation facts
+leave the original business observation intact with `DURABILITY_UNKNOWN`
+and no usable reference. Check the original task and retain its evidence.
+The archive checks any reported output against the operation, seal, source
+commit and five recorded digests. It checks the delivered wheel's SHA-256
+and the presence of its source ZIP without running or installing either.
+Reading a historical preparation does not grant permission to use it.
+
 For a full workspace edit, the original edit, final report, source commit
 and runner result must agree. The fixed validation must have succeeded once
 with complete stdout and stderr captures. The consumer checks the recorded

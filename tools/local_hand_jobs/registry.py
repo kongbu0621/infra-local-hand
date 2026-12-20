@@ -42,6 +42,37 @@ _BINDINGS = ("source_digest", "wheel_digest", "installed_payload_digest", "runti
 _PREREQUISITES = ("host.inspect", "ledger.prepare", "ledger.test.source", *SUITES, "ledger.test.installed_local")
 
 
+def prepared_output(operation, seal, facts):
+    """Derive the public v1 output from the same sealed facts, including on historical reads."""
+    bound = seal.get("bindings")
+    if not isinstance(bound, Mapping):
+        raise JobError("NOT_SEALED", "Missing preparation bindings")
+    ref = "prepared-" + operation
+    commit = bound.get("source_commit")
+    if (bound.get("prepared_ref") != ref or bound.get("source_operation_id") != operation
+            or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)):
+        raise JobError("CONFLICT", "Prepared source differs from the sealing operation")
+    values = {key: bound.get(key) for key in _BINDINGS}
+    if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in values.values()):
+        raise JobError("NOT_SEALED", "Preparation digest bindings are incomplete")
+    # Compact exports may have no runner result. Never infer the current host's
+    # source commit or re-admit a historical installation to check an archive.
+    if facts is not None:
+        nested = facts.get("bindings")
+        if (not isinstance(nested, dict) or facts.get("source_commit") != commit
+                or nested.get("source_commit", commit) != commit
+                or facts.get("readonly_enforced") is not True
+                or any(nested.get(k) != v or facts.get(k, v) != v for k, v in values.items())):
+            raise JobError("CONFLICT", "Prepared facts differ from the seal")
+        scripts = bound.get("script_blobs", {})
+        blobs = facts.get("source_blobs", {})
+        if (not isinstance(scripts, dict) or not isinstance(blobs, dict)
+                or any(blobs.get(k) != v for k, v in scripts.items())):
+            raise JobError("CONFLICT", "Prepared source differs from the sealed scripts")
+    return dict(schema_version="lh-prepared-output-v1", prepared_ref=ref, source_commit=commit,
+                bindings=values, source_operation_id=operation, seal_ref=seal["seal_id"])
+
+
 class Registry:
     def __init__(self, *, prepared_lookup: Callable[[str], Mapping | None] | None = None,
                  evidence_lookup: Callable[[Mapping], list[Mapping]] | None = None,
@@ -53,17 +84,23 @@ class Registry:
         self._lock = threading.RLock()
         self.digest = REGISTRY_DIGEST
 
-    def register_prepared(self, ref: str, facts: Mapping) -> None:
-        """Publish immutable facts only from the broker's successful seal callback."""
+    @classmethod
+    def validate_prepared(cls, ref: str, facts: Mapping) -> dict:
+        """Check a private copy before committing or publishing a prepared reference."""
         if type(ref) is not str or re.fullmatch(REF_PATTERN, ref) is None:
             raise JobError("INVALID_REQUEST", "Invalid prepared reference")
         facts = thaw(facts)
         if (facts.get("outcome") != "SUCCEEDED" or facts.get("evidence_state") != "SEALED"
                 or not facts.get("seal") or not facts.get("owner") or not facts.get("profile_ref")):
             raise JobError("NOT_SEALED", "Only successful sealed preparation can publish a reference")
-        self._check_prepared_fact(facts, {"profile_ref": facts["profile_ref"], "expected": facts.get("expected")},
+        cls._check_prepared_fact(facts, {"profile_ref": facts["profile_ref"], "expected": facts.get("expected")},
                                  Principal(facts["owner"], frozenset()))
         facts["prepared_ref"] = ref
+        return facts
+
+    def register_prepared(self, ref: str, facts: Mapping) -> None:
+        """Publish immutable facts only from the broker's successful seal callback."""
+        facts = self.validate_prepared(ref, facts)
         with self._lock:
             if ref in self._prepared and thaw(self._prepared[ref]) != facts:
                 raise JobError("CONFLICT", "Prepared reference cannot be overwritten")

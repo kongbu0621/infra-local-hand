@@ -61,6 +61,22 @@ def _integer(value: int, maximum: int) -> bool:
     return type(value) is int and 0 <= value <= maximum
 
 
+def validate_prepared_payload(bindings, members, execution_id=None):
+    """Check the wheel bytes already hashed while writing or verifying the ZIP."""
+    if not isinstance(bindings, dict) or "prepared_ref" not in bindings:
+        return
+    from .result_reader import result_name
+
+    # Compact manager exports may omit the file pair and the helper file.
+    helper = result_name(execution_id) if isinstance(execution_id, str) else None
+    require_files = any(m["name"] == helper for m in members)
+    payload = {m["name"]: m["sha256"] for m in members
+               if m["name"] in ("prepared-wheel.whl", "prepared-source.zip")}
+    if (require_files or payload) and (
+            len(payload) != 2 or payload["prepared-wheel.whl"] != bindings.get("wheel_digest")):
+        raise EvidenceError("CONFLICT", "Prepared payload is missing or differs from the wheel digest")
+
+
 def validate_frozen_events(events, operation_id, reconcile_id, event_seq):
     """Check the ordered prefix shared by the publisher and completed-job reader."""
     if not events:
@@ -652,6 +668,7 @@ class EvidenceStore:
                                 info.external_attr = (stat.S_IFREG | 0o600) << 16
                                 archive.writestr(info, data)
                                 entries.append({"name": name, "size": len(data), "sha256": _hash(data)})
+                            validate_prepared_payload(snapshot.bindings, entries, snapshot.quiescence.execution_id)
                             manifest = {"schema_version": "lh-evidence-manifest-v1",
                                         "operation_id": operation_id, "seal_id": seal_id,
                                         "event_seq": snapshot.event_seq, "complete": True,

@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -408,6 +409,157 @@ class LocalBundleTests(BundleFixture, unittest.TestCase):
             verify_local_bundle(*[self.raw[n] for n in ("evidence.zip", "evidence.manifest", "evidence.seal")],
                 operation_id=OP, seal_id=self.descriptor["seal_id"],
                 seal_sha256=self.descriptor["seal_sha256"], maximum=1)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux local evidence consumer")
+class PublishedStatusTests(unittest.TestCase):
+    """Exercise the public broker view and actual seals with the synthetic OS manager."""
+
+    def new_jobs(self):
+        from test_local_hand_jobs_integration import JobIntegrationTests
+        jobs = JobIntegrationTests()
+        jobs.setUp()
+        self.addCleanup(jobs.tearDown)
+        return jobs
+
+    def prepare(self, key):
+        return self.jobs.run_job(key, "ledger.prepare", {"source_ref": "source", "build_cache_ref": "cache"})
+
+    def source(self, status):
+        ref, = status["seal_refs"]
+        directory = self.jobs.store.root / ref["seal_id"]
+        files = {name: (directory / stored).read_bytes() for name, stored in
+                 (("evidence.zip", "evidence.zip"), ("evidence.manifest", "manifest.json"),
+                  ("evidence.seal", "seal.json"))}
+        raw = consumer._json(status)
+        return consumer._source(dict(files, **{"status.json": raw}), "test:broker", consumer._sha(raw))
+
+    def rejected(self, status):
+        with self.assertRaises(consumer.ArchiveError) as error:
+            self.source(status)
+        self.assertEqual(error.exception.code, "INVALID_INPUT")
+
+    def test_published_exit_is_distinct_from_the_frozen_business_exit(self):
+        self.jobs = self.new_jobs()
+        status = self.jobs.run_job("inspect", "host.inspect")
+        proof = status["exit_proof"]
+        self.assertEqual(self.source(status)["operation_id"], status["operation_id"])
+        # Compact responses can omit the proof or its helper exit code.
+        self.source({k: v for k, v in status.items() if k != "exit_proof"})
+        self.source(dict(status, exit_proof={k: v for k, v in proof.items() if k != "exit_code"}))
+        for key, value in (("future_start_blocked", False), ("tree_exited", False),
+                           ("collectors_stopped", False), ("writers_stopped", 1), ("effects_checked", False),
+                           ("exit_code", 1), ("exit_code", False), ("exit_code", None)):
+            with self.subTest(key=key, value=value):
+                self.rejected(dict(status, exit_proof=dict(proof, **{key: value})))
+        for change in (dict(exit_proof=None), dict(exit_proof={}), dict(helper_started=False),
+                       dict(helper_started=1), dict(side_effects="UNOBSERVED")):
+            with self.subTest(change=change):
+                self.rejected(dict(status, **change))
+
+    def test_prepared_output_belongs_to_the_original_seal(self):
+        self.jobs = self.new_jobs()
+        status = self.prepare("prepare-one")
+        other = self.prepare("prepare-two")
+        output = status["outputs"]
+        ref = self.jobs.client.prepared_reference(status)
+        tested = self.jobs.run_job("source", "ledger.test.source", {"prepared_ref": ref})
+        starts = list(self.jobs.manager.started)
+        for original in (status, other, tested):
+            self.assertEqual(self.source(original)["operation_id"], original["operation_id"])
+        self.source({k: v for k, v in status.items() if k != "outputs"})
+        with self.subTest(case="consumer of the prepared version"):
+            self.rejected(dict(tested, outputs=output))
+        for changed in (None, {}, other["outputs"], dict(output, schema_version="unknown"),
+                        dict(output, prepared_ref=other["outputs"]["prepared_ref"]),
+                        dict(output, source_operation_id=other["operation_id"]),
+                        dict(output, seal_ref=other["seal_refs"][0]["seal_id"]),
+                        dict(output, source_commit="b" * 40), dict(output, bindings={})):
+            with self.subTest(output=changed):
+                self.rejected(dict(status, outputs=changed))
+        for key in output["bindings"]:
+            with self.subTest(binding=key):
+                values = dict(output["bindings"], **{key: "d" * 64})
+                self.rejected(dict(status, outputs=dict(output, bindings=values)))
+        self.assertEqual(self.jobs.manager.started, starts)
+
+    def test_preparation_conflicts_do_not_publish_a_successful_reference(self):
+        from local_hand_jobs.contract import JobError
+
+        def changed(handle, plan):
+            result = program(handle, plan)
+            prepared = result["prepared"]
+            if case == "commit":
+                prepared["source_commit"] = "b" * 40
+            elif case == "digest":
+                prepared["bindings"]["wheel_digest"] = "e" * 64
+            elif case == "inventory":
+                prepared["wheel_digest"] = "e" * 64
+            elif case == "scripts":
+                prepared["source_blobs"] = {}
+            else:
+                prepared["readonly_enforced"] = False
+            return result
+
+        for case in ("commit", "digest", "inventory", "scripts", "writable"):
+            with self.subTest(case=case):
+                # Each unresolved publication intentionally retains the original resource barrier.
+                jobs = self.new_jobs()
+                program = jobs.manager._program
+                with mock.patch.object(jobs.manager, "_program", changed):
+                    client = jobs.client
+                    client.preflight()
+                    record = client.reserve_job(case, kind="ledger.prepare", profile_ref="fixture",
+                        inputs={"source_ref": "source", "build_cache_ref": "cache"})
+                    operation = record["request"]["operation_id"]
+                    client.submit(case)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        jobs.broker.tick()
+                        status = jobs.broker.status(operation, jobs.owner)
+                        if status["phase"] == "EXITED":
+                            break
+                        time.sleep(0.005)
+                    self.assertEqual(status["phase"], "EXITED")
+                    self.assertEqual(status["lifecycle"], "RECONCILE_REQUIRED")
+                    self.assertEqual(status["outcome"], "SUCCEEDED")
+                    self.assertEqual(status["evidence"], "DURABILITY_UNKNOWN")
+                    self.assertEqual(status["outputs"], {})
+                    self.assertEqual(status["seal_refs"], [])
+                    with self.assertRaises(JobError):
+                        client.prepared_reference(status)
+                    starts = list(jobs.manager.started)
+                    events = jobs.state.events("job", operation)
+                    self.assertEqual(events[-1]["kind"], "EVIDENCE_UNCERTAIN")
+                    jobs.broker.tick()
+                    self.assertEqual(jobs.state.events("job", operation), events)
+                    self.assertEqual(jobs.manager.started, starts)
+
+    def test_prepared_wheel_bytes_are_checked_before_publication(self):
+        from local_hand_jobs.result_reader import result_name
+        for case in ("valid", "changed", "no-source", "no-wheel", "no-payload"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                fixture = EvidenceFixture(Path(root))
+                members = ["stdout.log"]
+                payload = {result_name(fixture.snapshot.quiescence.execution_id): b"{}"}
+                if case not in ("no-wheel", "no-payload"):
+                    payload["prepared-wheel.whl"] = b"other" if case == "changed" else b"wheel"
+                if case not in ("no-source", "no-payload"):
+                    payload["prepared-source.zip"] = b"source fixture"
+                for name, raw in payload.items():
+                    members.append(name)
+                    (fixture.source / name).write_bytes(raw)
+                    (fixture.source / name).chmod(0o600)
+                fixture.snapshot = replace(fixture.snapshot, members=tuple(members),
+                    bindings=dict(prepared_ref="prepared-" + OP, source_operation_id=OP,
+                                  wheel_digest=consumer._sha(b"wheel")))
+                if case == "valid":
+                    fixture.sealed()
+                else:
+                    with self.assertRaises(EvidenceError) as caught:
+                        fixture.sealed()
+                    self.assertEqual(caught.exception.code, "CONFLICT")
+                    self.assertEqual(fixture.registered, {})
 
 
 @unittest.skipUnless(sys.platform == "linux" and HAS_LEDGER, "Install verified optional Ledger wheel for integration")

@@ -274,6 +274,15 @@ def _status(raw, expected_sha256):
     # even if the job was cancelled. Only the job may populate this archive.
     if "reconcile_id" in value:
         _fail("Use the original job status without reconcile_id for archival", "INVALID_INPUT")
+    # A sealed status exposes the publication helper's proof. The ZIP records
+    # the earlier business exit, whose helper can have a different exit code.
+    if "exit_proof" in value:
+        proof = value["exit_proof"]
+        if (not isinstance(proof, dict)
+                or not all(proof.get(k) is True for k in ("future_start_blocked", "tree_exited", "writers_stopped"))
+                or any(proof.get(k, True) is not True for k in ("collectors_stopped", "effects_checked"))
+                or type(proof.get("exit_code", 0)) is not int or proof.get("exit_code", 0) != 0):
+            _fail("Status does not confirm successful evidence publication", "INVALID_INPUT")
     _identity(value.get("operation_id"))
     _digest(value.get("request_digest"))
     refs = value.get("seal_refs")
@@ -334,7 +343,8 @@ def _verify_business_result(archive, manifest, status, events, stopped, data):
     if (stopped.execution_id != execution
             and re.fullmatch(rf"(?:job|reconcile)-{UUID_PATTERN}-.+", stopped.execution_id)):
         _fail("Stop proof belongs to a different execution", "INVALID_INPUT")
-    if any(obj.get("business_started", True) is not True for obj in (status, data)):
+    if any(obj.get(key, True) is not True for obj in (status, data)
+           for key in ("business_started", "helper_started")):
         _fail("Original business execution was not confirmed", "INVALID_INPUT")
     if (not any(e.get("kind") in ("ACCEPTED", "EXECUTION_INTENT", "LAUNCH_ENQUEUED") for e in events)
             and "runner_result" not in data and "exit_proof" not in data and name not in members):
@@ -384,6 +394,31 @@ def _verify_business_result(archive, manifest, status, events, stopped, data):
         if canonical_bytes(stored) != canonical_bytes(result):
             _fail("Sealed business file differs from the recorded result", "INVALID_INPUT")
     return result
+
+
+def _verify_published_status(status, manifest, data, business):
+    from .evidence import validate_prepared_payload
+    from .registry import prepared_output
+
+    # Only compare observations present in the retained export. Reconciliation
+    # summaries and the status timestamp can legitimately change after sealing.
+    effects = [_json(obj["side_effects"]) for obj in (status, data, business or {}) if "side_effects" in obj]
+    if len(set(effects)) > 1:
+        _fail("Status differs from the observed business effects", "INVALID_INPUT")
+
+    bindings = manifest["bindings"]
+    expected = {}
+    if "prepared_ref" in bindings or "source_operation_id" in bindings:
+        facts = None if business is None else business.get("prepared")
+        if business is not None and not isinstance(facts, dict):
+            _fail("Missing sealed preparation result", "INVALID_INPUT")
+        try:
+            expected = prepared_output(status["operation_id"], manifest, facts)
+            validate_prepared_payload(bindings, manifest["members"], (business or {}).get("execution_id"))
+        except JobError:
+            _fail("Prepared output differs from its sealed source or payload", "INVALID_INPUT")
+    if "outputs" in status and _json(status["outputs"]) != _json(expected):
+        _fail("Status outputs differ from the sealed job", "INVALID_INPUT")
 
 
 def _verify_workspace_validation(checks, members, prefix):
@@ -515,6 +550,7 @@ def _verify_job_exit(archive, manifest, status):
         _fail("Sealed evidence does not confirm a successful original execution", "INVALID_INPUT")
     try:
         business = _verify_business_result(archive, manifest, status, events, proof, exit_data)
+        _verify_published_status(status, manifest, exit_data, business)
         return _workspace_source(archive, manifest, business)
     except (KeyError, TypeError, ValueError, RecursionError):
         _fail("Invalid original business execution evidence", "INVALID_INPUT")
