@@ -270,6 +270,10 @@ def _status(raw, expected_sha256):
             or value.get("phase") != "EXITED" or value.get("outcome") != "SUCCEEDED"
             or value.get("evidence") != "SEALED"):
         _fail("Only completed SUCCEEDED / SEALED tasks are supported", "INVALID_INPUT")
+    # A successful reconciliation shares the job's ID and request digest,
+    # even if the job was cancelled. Only the job may populate this archive.
+    if "reconcile_id" in value:
+        _fail("Use the original job status without reconcile_id for archival", "INVALID_INPUT")
     _identity(value.get("operation_id"))
     _digest(value.get("request_digest"))
     refs = value.get("seal_refs")
@@ -286,6 +290,9 @@ def _source(files, producer, status_sha256):
     seal = status["seal_refs"][0]
     manifest = verify_local_bundle(files["evidence.zip"], files["evidence.manifest"],
         files["evidence.seal"], operation_id=status["operation_id"], **seal)
+    # The verified manifest also binds the seal's reconciliation identity.
+    if manifest.get("reconcile_id") is not None:
+        _fail("Reconciliation evidence cannot be archived as a job result", "INVALID_INPUT")
     source = dict(schema_version="lh-artifact-source-v1", producer=_identity(producer),
                   operation_id=status["operation_id"], request_digest=status["request_digest"],
                   status_sha256=status_sha256, outcome=status["outcome"], **seal)

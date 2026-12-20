@@ -56,6 +56,44 @@ class LocalBundleTests(BundleFixture, unittest.TestCase):
                 with self.assertRaises(EvidenceError):
                     self.verify(changed)
 
+    def test_completed_task_excludes_reconciliation_status_and_evidence(self):
+        # Observations have the parent's operation ID and request digest, but
+        # their own outcome. A successful observation can follow a cancelled job.
+        rid = "e013f084-1e57-4c43-8edc-361a363d658d"
+        snapshot = self.fixture.snapshot
+        self.fixture.snapshot = replace(snapshot, reconcile_id=rid, event_seq=9,
+            previous_seal_id=self.descriptor["seal_id"],
+            quiescence=replace(snapshot.quiescence, event_seq=9),
+            broker_events=({"seq": 9, "namespace": "reconcile", "id": rid,
+                            "kind": "OBSERVATION_EXIT", "observed_at": 2, "data_json": "{}"},))
+        observation = self.fixture.store.seal(OP)
+        directory = self.fixture.store.root / observation["seal_id"]
+        files = {"evidence.zip": (directory / "evidence.zip").read_bytes(),
+                 "evidence.manifest": (directory / "manifest.json").read_bytes(),
+                 "evidence.seal": (directory / "seal.json").read_bytes()}
+        manifest = verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
+            operation_id=OP, seal_id=observation["seal_id"], seal_sha256=observation["seal_sha256"])
+        self.assertEqual(manifest["reconcile_id"], rid)
+
+        def source(bundle, descriptor, **fields):
+            status = dict(operation_id=OP, request_digest="a" * 64, lifecycle="TERMINAL",
+                phase="EXITED", outcome="SUCCEEDED", evidence="SEALED",
+                seal_refs=[{key: descriptor[key] for key in ("seal_id", "seal_sha256")}], **fields)
+            raw = consumer._json(dict(structuredContent=status, isError=False))
+            return consumer._source({**bundle, "status.json": raw}, "test:local-hand", consumer._sha(raw))
+
+        parent = source(self.raw, self.descriptor, reconciliations=[{"reconcile_id": rid}])
+        self.assertEqual(parent["seal_id"], self.descriptor["seal_id"])
+        for label, bundle, descriptor, fields in (
+            ("observation", files, observation, dict(reconcile_id=rid)),
+            ("status only", self.raw, self.descriptor, dict(reconcile_id=rid)),
+            ("seal only", files, observation, {}),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(consumer.ArchiveError) as raised:
+                    source(bundle, descriptor, **fields)
+                self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
     def test_wrong_operation_and_expansion_budget_rejected(self):
         with self.assertRaises(EvidenceError):
             verify_local_bundle(*[self.raw[n] for n in ("evidence.zip", "evidence.manifest", "evidence.seal")],
@@ -523,7 +561,8 @@ class ArchiveTests(BundleFixture, unittest.TestCase):
     def test_unknown_running_unsealed_or_wrong_trusted_digest_rejected_before_staging(self):
         original = dict(self.status)
         for key, value in (("outcome", "UNKNOWN"), ("lifecycle", "RUNNING"),
-                           ("phase", "BUSINESS"), ("evidence", "STAGING")):
+                           ("phase", "BUSINESS"), ("evidence", "STAGING"),
+                           ("reconcile_id", "e013f084-1e57-4c43-8edc-361a363d658d")):
             self.status = dict(original, **{key: value})
             self.save_status()
             with self.assertRaises(consumer.ArchiveError):

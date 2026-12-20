@@ -56,12 +56,22 @@ local-hand-jobs --socket /absolute/deployment/maintenance.sock lh_capabilities -
 `FAILED` 时保留返回，修复原因后可用同一 UUID、原参数加 `retry_failed=true` 重试准备。
 提交响应不明时沿原 `operation_id` 查询，不能把准备重试当作业务重放。
 
-保存完整原请求与 `request_digest`。取消使用 `expected_request_digest` 和明确的 `target`；
+**查原任务。** 提交前保存所用节点、调用主体、完整请求和 `request_digest`。断线后以原身份连接原节点，
+只把原 `operation_id` 传给 `lh_job_status`。核对返回的 ID 和请求摘要，摘要是返回值，不能作为该查询的参数。
+查不到、没权限或暂时读不到时，先核对入口、身份和任务记录，保留未确认状态。不要据此另建任务。
+
+取消使用 `expected_request_digest` 和明确的 `target`；
 取消整个原任务时为 `{"kind":"job"}`，随后查询退出证明。
 重连后的 `lh_job_status` 查询与 `lh_job_reconcile` 核对执行是不同操作；当前常驻入口不提供后者。
-只有已暴露且获准使用该工具的入口才能发起核对，并需保留该轮独立的 `reconcile_id`，使用原任务 ID 和摘要核对原效果。
-证据按清单分页、按块取回；`lh_evidence_read_chunk` 的 `expected_sha256` 来自可信清单，
-最终核对原任务关联、文件大小及完整摘要。
+只有已暴露且获准使用该工具的入口才能发起核对。发起新一轮核对可能启动辅助进程，要保留独立的 `reconcile_id`。
+
+**区分原任务与核对轮次。** 查询时加上 `reconcile_id` 会返回该轮核对的状态。它与原任务共用
+`operation_id` 和 `request_digest`。例如，任务在启动前取消，随后核对成功，原任务仍是 `CANCELLED`。
+原任务状态可列出 `reconciliations` 历史，顶层没有 `reconcile_id`。
+
+`lh_evidence_manifest` 按任务分页，可能同时列出原任务与核对轮次的文件。取原任务证据时，
+用原状态的 `seal_refs` 核对 `seal_id` 和 `seal_sha256`，只选该任务下 `reconcile_id` 为空值（`null`）的对应条目。
+`lh_evidence_read_chunk` 的 `expected_sha256` 取自所选文件的 `sha256`。组装后核对总字节数和完整文件摘要。
 
 MCP 客户端应读取已安装服务暴露的工具 schema；源码中的当前参数定义见
 [contract.py](../tools/local_hand_jobs/contract.py)，返回结构和工具说明见
@@ -71,10 +81,19 @@ MCP 客户端应读取已安装服务暴露的工具 schema；源码中的当前
 ## Archive and read a completed result locally
 
 `local-hand-archive` is an optional Linux caller-side consumer of Artifact Ledger.
-It accepts an already completed `SUCCEEDED / SEALED` task and retains the exact
+Use the original job's `lh_job_status` result with `lifecycle=TERMINAL`,
+`phase=EXITED`, `outcome=SUCCEEDED`, `evidence=SEALED` and exactly one seal
+reference. The archive retains the exact
 ZIP, external manifest, seal, original status response and source information.
 For `workspace.edit`, the ZIP includes the patch, before/after bytes and fixed
 validation output. Nothing in the bundle is executed or applied.
+
+A reconciliation has its own outcome and seal. Query the job without
+`reconcile_id`. A status with a top-level `reconcile_id` or a verified bundle
+for a reconciliation is rejected before staging. The same check runs on
+resume, read-back and recovery checkpoint verification. If an older build
+archived a reconciliation as a job, keep the store intact and check the
+original job record separately. The consumer does not rewrite the archive.
 
 Install a verified `infra-artifact-ledger` wheel alongside this package in an
 independent Python 3.12 environment. This integration uses the public
