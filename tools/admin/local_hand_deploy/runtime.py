@@ -130,11 +130,14 @@ class PlanningEnvironment:
                 result[component] = offline_readback(self, component, selected, deadline=deadline, candidates=candidates)
                 continue
             def call(request):
-                observed = self._probe(component, retention=request)
+                observed = self._probe(component, retention=request, deadline=deadline)
                 self._match_loaded(observed["loaded"], selected["selection"], component)
                 return observed["readback"]
             result[component] = collect(call, deadline=deadline)
-        return merge_readbacks(result.values())
+        merged = merge_readbacks(result.values())
+        if time.monotonic() >= deadline:
+            raise DeployError("RETENTION_LIMIT", "Retained verification exceeded its time budget")
+        return merged
 
     def _gateway_instance(self, container_id=None):
         adapter = self.gateway

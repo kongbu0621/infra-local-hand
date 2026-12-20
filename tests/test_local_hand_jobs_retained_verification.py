@@ -360,6 +360,55 @@ class RetainedReadbackTests(unittest.TestCase):
             retained_probe.merge_readbacks([original, dict(original, bytes_verified=0)])
         self.assertEqual(retained_probe.merge_readbacks([original, copy.deepcopy(original)]), original)
 
+    def test_merge_requires_original_identity_even_without_any_seals(self):
+        original = self.capture()
+        for sealed in (False, True):
+            good = copy.deepcopy(original)
+            if not sealed:
+                good["tasks"][0].update(catalog_digest=None, artifacts=[])
+                good["bytes_verified"] = 0
+            self.assertEqual(retained_probe.merge_readbacks([good]), good)
+            for field, value in (("principal_id", None), ("request_digest", None), ("status_digest", None),
+                                 ("principal_id", []), ("request_digest", "g"*64), ("status_digest", False)):
+                report = copy.deepcopy(good)
+                task = report["tasks"][0]
+                if value is None:
+                    del task[field]
+                else:
+                    task[field] = value
+                with self.subTest(sealed=sealed, field=field, value=value), self.assertRaises(JobError):
+                    retained_probe.merge_readbacks([report])
+
+    def test_offline_catalog_cannot_double_count_a_seal_or_reassign_its_files(self):
+        original = self.capture()
+        for case in ("round alias", "digest alias", "other task", "empty round", "invalid digest", "oversize seal"):
+            report = copy.deepcopy(original)
+            task = report["tasks"][0]
+            items = task["artifacts"]
+            if case == "round alias":
+                rid = "728a6a4b-3dbf-42f0-9bad-f811f9d64aae"
+                items.extend([dict(item, reconcile_id=rid) for item in items])
+            elif case == "digest alias":
+                copies = [dict(item, seal_sha256="f"*64) for item in items]
+                next(it for it in copies if it["role"] == "seal")["sha256"] = "f"*64
+                items.extend(copies)
+            elif case == "other task":
+                task["operation_id"] = "81bc0eda-e511-40a0-84b4-70831c6cecc1"
+                for item in items:
+                    item["operation_id"] = task["operation_id"]
+            elif case == "empty round":
+                for item in items:
+                    item["reconcile_id"] = ""
+            elif case == "invalid digest":
+                items[0]["sha256"] = "g"*64
+            else:
+                next(it for it in items if it["role"] == "seal")["size"] = 65537
+            task["catalog_digest"] = self.catalog_digest(task)
+            report["bytes_verified"] = sum(item["size"] for item in items)
+            reports = [original, report] if case == "other task" else [report]
+            with self.subTest(case), self.assertRaises(JobError):
+                retained_probe.merge_readbacks(reports)
+
     def test_result_identity_survives_new_mcp_route_without_hiding_conflicts(self):
         snapshot = self.capture()
         # The first MCP may replace a stopped-manager reader or expose the

@@ -9,10 +9,13 @@ from contextvars import ContextVar
 from contextlib import contextmanager, nullcontext
 import hashlib
 import os
+import re
 from pathlib import Path
 import time
 
-from .contract import JobError, MAX_SAFE_INTEGER, Principal, canonical_bytes, validate_tool_args
+from .contract import (DIGEST_PATTERN, UUID4_PATTERN, UUID_PATTERN, JobError, MAX_SAFE_INTEGER,
+                       Principal, canonical_bytes, validate_tool_args)
+from .evidence import DEFAULT_CHUNK, MAX_CHUNK
 from .task_session import read_descriptor
 
 MAX_TASKS = 128
@@ -146,6 +149,18 @@ def _fingerprint(value):
         raise JobError("CONFLICT", "Malformed retained verification data") from error
 
 
+def _matches(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def _task_identity(task):
+    if (not isinstance(task, dict) or not _matches(task.get("operation_id"), UUID4_PATTERN)
+            or not isinstance(task.get("principal_id"), str) or not 1 <= len(task["principal_id"]) <= 256
+            or not _matches(task.get("request_digest"), DIGEST_PATTERN)):
+        raise JobError("CONFLICT", "Retained task identity is incomplete")
+    return task["operation_id"]
+
+
 def _catalog_groups(operation, artifacts, catalog):
     """Validate the same catalog on direct reads and offline reader replies."""
     if not isinstance(artifacts, list) or catalog != (_fingerprint(artifacts) if artifacts else None):
@@ -154,16 +169,18 @@ def _catalog_groups(operation, artifacts, catalog):
     for item in artifacts:
         if (not isinstance(item, dict) or type(item.get("size")) is not int or item["size"] < 0
                 or type(item.get("event_seq")) is not int or not 0 <= item["event_seq"] <= MAX_SAFE_INTEGER
-                or not isinstance(item.get("sha256"), str) or len(item["sha256"]) != 64):
+                or not _matches(item.get("sha256"), DIGEST_PATTERN)):
             raise JobError("CONFLICT", "Malformed retained evidence descriptor")
         seal, role, rid = item.get("seal_id"), item.get("role"), item.get("reconcile_id")
         digest = item.get("seal_sha256")
         if (item.get("operation_id") != operation or role not in ("zip", "manifest", "seal")
-                or not isinstance(seal, str) or not isinstance(digest, str)
-                or "reconcile_id" not in item or (rid is not None and not isinstance(rid, str))
+                or not _matches(seal, UUID_PATTERN) or not _matches(digest, DIGEST_PATTERN)
+                or "reconcile_id" not in item or (rid is not None and not _matches(rid, UUID4_PATTERN))
                 or item.get("artifact_id") != seal + "." + role
                 or (role == "seal" and item.get("sha256") != digest)):
             raise JobError("CONFLICT", "Retained evidence descriptor differs from its task or seal")
+        if role == "seal" and item["size"] > DEFAULT_CHUNK:
+            raise JobError("LIMIT_EXCEEDED", "External seal exceeds its byte budget")
         roles = groups.setdefault((rid, seal, digest), {})
         if role in roles:
             raise JobError("CONFLICT", "Retained evidence role is duplicated")
@@ -184,11 +201,12 @@ def _verified_tasks(snapshot):
     if len(snapshot["tasks"]) > MAX_TASKS:
         raise JobError("LIMIT_EXCEEDED", "Retained reader exceeds the task budget")
     for task in snapshot["tasks"]:
-        if (not isinstance(task, dict) or not isinstance(task.get("operation_id"), str)
-                or not task["operation_id"] or task["operation_id"] in seen):
-            raise JobError("CONFLICT", "Retained readback has an ambiguous task")
-        seen.add(task["operation_id"])
-        _catalog_groups(task["operation_id"], task.get("artifacts"), task.get("catalog_digest"))
+        operation = _task_identity(task)
+        if (operation in seen or not _matches(task.get("status_digest"), DIGEST_PATTERN)
+                or "catalog_digest" not in task):
+            raise JobError("CONFLICT", "Retained readback has an ambiguous or incomplete task")
+        seen.add(operation)
+        _catalog_groups(operation, task.get("artifacts"), task["catalog_digest"])
         total += sum(item["size"] for item in task["artifacts"])
     if type(snapshot.get("bytes_verified")) is not int or snapshot["bytes_verified"] != total:
         raise JobError("CONFLICT", "Retained reader byte count differs from its inventory")
@@ -207,6 +225,12 @@ def merge_readbacks(snapshots):
             if len(found) > MAX_TASKS:
                 raise JobError("LIMIT_EXCEEDED", "Combined retained routes exceed their task budget")
     tasks = [found[key] for key in sorted(found)]
+    # The seal bytes bind one operation and one observation. Check ownership
+    # after collapsing equivalent routes, before counting any seal twice.
+    seals = [item for task in tasks for item in task["artifacts"] if item["role"] == "seal"]
+    if (len({item["seal_id"] for item in seals}) != len(seals)
+            or len({item["sha256"] for item in seals}) != len(seals)):
+        raise JobError("CONFLICT", "Retained seal belongs to multiple catalog entries")
     total = sum(item["size"] for task in tasks for item in task["artifacts"])
     if total > MAX_BYTES:
         raise JobError("LIMIT_EXCEEDED", "Combined retained routes exceed their byte budget")
@@ -272,7 +296,6 @@ def collect(call, *, deadline, maximum_bytes=MAX_BYTES):
 
 def _collect(call, *, deadline, maximum_bytes):
     """Read back every sealed byte through the selected read API, with bounds."""
-    from .evidence import MAX_CHUNK
     from .evidence_client import EvidenceClient
 
     def request(value):
@@ -293,10 +316,10 @@ def _collect(call, *, deadline, maximum_bytes):
     result, total, artifact_count = [], 0, 0
     seen = set()
     for task in tasks:
-        if (not isinstance(task, dict) or set(task) != {"operation_id", "principal_id", "request_digest"}
-                or task["operation_id"] in seen):
+        operation = _task_identity(task)
+        if set(task) != {"operation_id", "principal_id", "request_digest"} or operation in seen:
             raise JobError("CONFLICT", "Retained task index is ambiguous")
-        seen.add(task["operation_id"])
+        seen.add(operation)
         def read(tool, arguments):
             return request({"action": "deployment_retention_read", "tool": tool,
                             "principal_id": task["principal_id"], "arguments": arguments})
