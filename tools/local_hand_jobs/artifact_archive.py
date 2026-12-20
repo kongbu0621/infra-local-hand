@@ -383,6 +383,87 @@ def _verify_business_result(archive, manifest, status, events, stopped, data):
         stored = decode_object(archive.read(name).decode("utf-8"))
         if canonical_bytes(stored) != canonical_bytes(result):
             _fail("Sealed business file differs from the recorded result", "INVALID_INPUT")
+    return result
+
+
+def _verify_workspace_validation(checks, members, prefix):
+    if len(checks) != 1:
+        _fail("Expected one fixed workspace validation", "INVALID_INPUT")
+    check = checks[0]
+    if (check.get("outcome") != "SUCCEEDED" or type(check.get("exit_code")) is not int
+            or check["exit_code"] != 0 or check.get("truncated") is not False
+            or check.get("drain_incomplete") is not False):
+        _fail("Workspace validation did not complete successfully", "INVALID_INPUT")
+    sizes = {stream: members[prefix + "workspace-validation." + stream]["size"]
+             for stream in ("stdout", "stderr")}
+    if (any(_json(check.get(key)) != _json(sizes) for key in ("bytes_seen", "bytes_retained"))
+            or _json(check.get("bytes_discarded")) != _json(dict(stdout=0, stderr=0))):
+        _fail("Workspace validation logs differ from the recorded capture", "INVALID_INPUT")
+
+
+def _workspace_source(archive, manifest, business):
+    """Bind the edit before validation to the same execution's final report."""
+    members = {m["name"]: m for m in manifest["members"]}
+    names = [name for name in members if name.rsplit("/", 1)[-1] == "workspace-result.json"]
+    checks = []
+    if business is not None:
+        stages = business.get("stages", [])
+        if not isinstance(stages, list) or any(not isinstance(stage, dict) for stage in stages):
+            _fail("Invalid recorded business stages", "INVALID_INPUT")
+        checks = [stage for stage in stages if stage.get("name") == "workspace-validation"]
+        if not names and (checks or "workspace" in business or any(
+                name.endswith(("/workspace-edit.json", "/workspace-validation.stdout",
+                               "/workspace-validation.stderr")) for name in members)):
+            _fail("Missing workspace result for the executed edit", "INVALID_INPUT")
+    if not names:
+        return None
+    if len(names) != 1 or "/" not in names[0]:
+        _fail("Ambiguous workspace result in the sealed evidence")
+    prefix = names[0].rsplit("/", 1)[0] + "/"
+
+    def report(name):
+        member = prefix + name
+        if members[member]["size"] > 65536:
+            _fail("Workspace report exceeds its byte budget", "LIMIT_EXCEEDED")
+        return _decode(archive.read(member))
+
+    result = report("workspace-result.json")
+    if (result.get("schema_version") != "lh-workspace-edit-v1"
+            or result.get("scope") != "TASK_OWNED_COPY"
+            or result.get("original_modified") is not False
+            or any(result.get(key) is not True for key in ("read_back_verified",
+                "validation_succeeded", "edited_file_unchanged_by_validation"))):
+        _fail("Workspace result does not describe a validated private edit")
+    if (not isinstance(result.get("source_commit"), str)
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", result["source_commit"]) is None
+            or any(not isinstance(result.get(key), str) or not result[key]
+                   for key in ("source_ref", "relative_path", "validation_ref"))):
+        _fail("Workspace source or validation identity is invalid")
+    for label in ("before", "after"):
+        member = members.get(prefix + "workspace-" + label + ".txt")
+        if member is None or member["sha256"] != result.get(label + "_sha256"):
+            _fail("Workspace before/after binding differs from the manifest")
+
+    if business is not None:
+        execution = "job-" + manifest["operation_id"] + "-business"
+        if (prefix != "business-" + _sha(execution.encode())[:16] + "/"
+                or _json(business.get("workspace")) != _json(result)
+                or business["facts"]["source_commit"] != result["source_commit"]
+                or business["facts"]["inputs_stable"] is not True
+                or not isinstance(result.get("git_status"), str)):
+            _fail("Workspace report differs from the executed edit", "INVALID_INPUT")
+        # Validation may create other files. Preserve both patches for the consumer.
+        if any(prefix + name not in members for name in ("workspace.patch", "workspace-final.patch")):
+            _fail("Missing workspace patch evidence", "INVALID_INPUT")
+        _verify_workspace_validation(checks, members, prefix)
+    if manifest["bindings"].get("source_commit", result["source_commit"]) != result["source_commit"]:
+        _fail("Workspace source differs from sealed bindings", "INVALID_INPUT")
+    if business is not None or prefix + "workspace-edit.json" in members:
+        added = {"validation_succeeded", "edited_file_unchanged_by_validation", "git_status"}
+        original = {key: value for key, value in result.items() if key not in added}
+        if _json(report("workspace-edit.json")) != _json(original):
+            _fail("Workspace edit differs from its final report", "INVALID_INPUT")
+    return result
 
 
 def _verify_job_exit(archive, manifest, status):
@@ -433,7 +514,8 @@ def _verify_job_exit(archive, manifest, status):
             or last.get("kind") != "EXECUTION_EXIT" or exit_data.get("outcome") != "SUCCEEDED"):
         _fail("Sealed evidence does not confirm a successful original execution", "INVALID_INPUT")
     try:
-        _verify_business_result(archive, manifest, status, events, proof, exit_data)
+        business = _verify_business_result(archive, manifest, status, events, proof, exit_data)
+        return _workspace_source(archive, manifest, business)
     except (KeyError, TypeError, ValueError, RecursionError):
         _fail("Invalid original business execution evidence", "INVALID_INPUT")
 
@@ -451,33 +533,10 @@ def _source(files, producer, status_sha256):
     source = dict(schema_version="lh-artifact-source-v1", producer=_identity(producer),
                   operation_id=status["operation_id"], request_digest=status["request_digest"],
                   status_sha256=status_sha256, outcome=status["outcome"], **seal)
-    names = [m["name"] for m in manifest["members"] if m["name"].endswith("/workspace-result.json")]
     with zipfile.ZipFile(io.BytesIO(files["evidence.zip"])) as archive:
-        _verify_job_exit(archive, manifest, status)
-        if names:
-            if len(names) != 1:
-                _fail("Ambiguous workspace result in the sealed evidence")
-            if archive.getinfo(names[0]).file_size > 65536:
-                _fail("Workspace result exceeds its byte budget", "LIMIT_EXCEEDED")
-            result = _decode(archive.read(names[0]))
-            if (result.get("schema_version") != "lh-workspace-edit-v1"
-                    or result.get("scope") != "TASK_OWNED_COPY"
-                    or result.get("original_modified") is not False
-                    or any(result.get(key) is not True for key in ("read_back_verified",
-                        "validation_succeeded", "edited_file_unchanged_by_validation"))):
-                _fail("Workspace result does not describe a validated private edit")
-            if (not isinstance(result.get("source_commit"), str)
-                    or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", result["source_commit"]) is None
-                    or any(not isinstance(result.get(key), str) or not result[key]
-                           for key in ("source_ref", "relative_path", "validation_ref"))):
-                _fail("Workspace source or validation identity is invalid")
-            prefix = names[0].rsplit("/", 1)[0] + "/"
-            for label in ("before", "after"):
-                member = next((m for m in manifest["members"]
-                               if m["name"] == prefix + "workspace-" + label + ".txt"), None)
-                if member is None or member["sha256"] != result.get(label + "_sha256"):
-                    _fail("Workspace before/after binding differs from the manifest")
-            source["workspace"] = result
+        workspace = _verify_job_exit(archive, manifest, status)
+        if workspace is not None:
+            source["workspace"] = workspace
     return source
 
 
@@ -706,6 +765,14 @@ def _check_new_task(root, producer, operation_id):
                     _fail("This task already has a committed operation; restore its original requests")
 
 
+def _same_source(left, right):
+    # Python dictionary equality treats JSON false and 0 (or true and 1) as equal.
+    try:
+        return _json(left) == _json(right)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _load_version(ledger, artifact_id, version_id):
     artifact = ledger.get_record("artifact", _identity(artifact_id))
     version = ledger.get_record("version", _identity(version_id))
@@ -730,7 +797,8 @@ def _load_version(ledger, artifact_id, version_id):
             _fail("Archived bytes differ from their version", "INTEGRITY_FAILURE")
         files[name] = raw
     source = _decode(files["source.json"])
-    if _source(files, source.get("producer"), source.get("status_sha256")) != source:
+    expected = _source(files, source.get("producer"), source.get("status_sha256"))
+    if not _same_source(expected, source):
         _fail("Archived source binding differs from its evidence", "INTEGRITY_FAILURE")
     expected_ref = "local-hand:" + source["producer"] + ":" + source["operation_id"]
     if version["external_source_refs"] != [expected_ref]:
@@ -794,8 +862,8 @@ def archive_result(store, *, producer, status_path, status_sha256, evidence_dir)
             from .evidence import _open_root
             with _open_root(root / name, os.geteuid()):
                 old = _decode(_read(root / name / "source.json", LIMITS["source.json"]))
-            if ({k: v for k, v in old.items() if k != "status_sha256"}
-                    != {k: v for k, v in source.items() if k != "status_sha256"}):
+            if not _same_source({k: v for k, v in old.items() if k != "status_sha256"},
+                                {k: v for k, v in source.items() if k != "status_sha256"}):
                 _fail("This task is already bound to different evidence")
         else:
             _check_new_task(root, producer, operation_id)

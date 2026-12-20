@@ -104,8 +104,15 @@ by its execution ID and compares its JSON values and types with the recorded
 result. A later helper reporting error can coexist with a verified business
 success. A missing launch receipt alone does not invalidate that proof.
 
+For a full workspace edit, the original edit, final report, source commit
+and runner result must agree. The fixed validation must have succeeded once
+with complete stdout and stderr captures. The consumer checks the recorded
+byte counts against the sealed log sizes. Both patches are retained because
+validation can change other files. The downstream consumer decides whether
+to accept the patch. Read-back also checks the JSON types in `source.json`.
+
 Compact v1 exports may have only an exit event and an opaque stop proof ID.
-They remain readable, but cannot establish the omitted launch details.
+They remain readable, but cannot establish omitted launch or validation details.
 An explicit broker ID for another task, a reconciliation or a different
 phase is rejected even in a compact export.
 

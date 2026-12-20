@@ -44,6 +44,83 @@ class BundleFixture:
         return verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
             operation_id=OP, seal_id=self.descriptor["seal_id"], seal_sha256=self.descriptor["seal_sha256"])
 
+    def sealed_job(self, fixture=None):
+        fixture = fixture or self.fixture
+        record = fixture.store.seal(OP)
+        directory = fixture.store.root / record["seal_id"]
+        files = {name: (directory / stored).read_bytes() for name, stored in
+                 (("evidence.zip", "evidence.zip"), ("evidence.manifest", "manifest.json"),
+                  ("evidence.seal", "seal.json"))}
+        status = dict(operation_id=OP, request_digest="a" * 64, lifecycle="TERMINAL",
+            phase="EXITED", outcome="SUCCEEDED", evidence="SEALED", event_seq=10,
+            seal_refs=[{key: record[key] for key in ("seal_id", "seal_sha256")}])
+        raw = consumer._json(dict(structuredContent=status, isError=False))
+        files["status.json"] = raw
+        return files, raw, record
+
+    def workspace_job(self, *, report=None, edit=None, workspace=None, stage=None, facts=None,
+                      omit=(), prefix=None, extra=None, duplicate=False, no_op=False, bindings=None):
+        """Seal after applying the differences so even negative cases verify as bundles."""
+        from local_hand_jobs.result_reader import result_name
+        fixture = EvidenceFixture(Path(tempfile.mkdtemp(dir=self.root)))
+        snapshot = replace(fixture.snapshot, bindings=bindings or fixture.snapshot.bindings)
+        execution = f"job-{OP}-business"
+        prefix = prefix or "business-" + consumer._sha(execution.encode())[:16]
+        before, after = b"old\n", b"old\n" if no_op else b"new\n"
+        proposal = dict(schema_version="lh-workspace-edit-v1", scope="TASK_OWNED_COPY",
+            source_ref="project:test", source_commit="a" * 40, relative_path="hello.txt",
+            validation_ref="core", original_modified=False, read_back_verified=True,
+            before_sha256=consumer._sha(before), after_sha256=consumer._sha(after))
+        final = dict(proposal, validation_succeeded=True, edited_file_unchanged_by_validation=True,
+                     git_status="" if no_op else " M hello.txt\n?? generated.txt\n")
+        payload = {"workspace-before.txt": before, "workspace-after.txt": after,
+                   "workspace.patch": b"" if no_op else b"proposal",
+                   "workspace-final.patch": b"" if no_op else b"includes test output",
+                   "workspace-edit.json": consumer._json(dict(proposal, **(edit or {}))),
+                   "workspace-result.json": json.dumps(dict(final, **(report or {})), indent=1).encode(),
+                   "workspace-validation.stdout": b"", "workspace-validation.stderr": b"OK\n"}
+        payload.update(extra or {})
+        sizes = dict(stdout=0, stderr=3)
+        check = dict(name="workspace-validation", exit_code=0, outcome="SUCCEEDED",
+                     truncated=False, drain_incomplete=False, bytes_seen=sizes, bytes_retained=sizes,
+                     bytes_discarded=dict(stdout=0, stderr=0))
+        check.update(stage or {})
+        result = dict(execution_id=execution, phase="business", outcome="SUCCEEDED",
+            effects_checked=True, business_started=True, bindings=snapshot.bindings,
+            facts=dict(source_commit=proposal["source_commit"], inputs_stable=True),
+            stages=[check, check] if duplicate else [check], workspace=dict(final, **(workspace or {})))
+        result["facts"].update(facts or {})
+        for key in omit:
+            if key in result:
+                del result[key]
+            else:
+                del payload[key]
+        name = result_name(execution)
+        content = {prefix + "/" + key: raw for key, raw in payload.items()}
+        members = (*snapshot.members, name, *content)
+        result["evidence_snapshot"] = dict(members=list(members))
+        content[name] = consumer._json(result)
+        (fixture.source / prefix).mkdir(mode=0o700, exist_ok=True)
+        for member, raw in content.items():
+            path = fixture.source / member
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        proof = dict(state="EXITED", execution_id=execution, helper_result_verified=True,
+                     future_start_blocked=True, tree_exited=True, collectors_stopped=True,
+                     writers_stopped=True, effects_checked=True, exit_code=0, result=result)
+        events = ((1, "ACCEPTED", {}),
+                  (4, "EXECUTION_INTENT", dict(phase="BUSINESS", handles={"business": {"execution_id": execution}})),
+                  (7, "EXECUTION_EXIT", dict(phase="AWAITING_SEAL", outcome="SUCCEEDED",
+                                             runner_result=result, exit_proof=proof)))
+        fixture.snapshot = replace(snapshot, members=members,
+            quiescence=replace(snapshot.quiescence, execution_id=execution),
+            broker_events=tuple(dict(snapshot.broker_events[-1], seq=seq, kind=kind, data_json=json.dumps(data))
+                                for seq, kind, data in events))
+        files, raw, seal = self.sealed_job(fixture)
+        verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
+            operation_id=OP, seal_id=seal["seal_id"], seal_sha256=seal["seal_sha256"])
+        return files, consumer._sha(raw)
+
 
 @unittest.skipUnless(sys.platform == "linux", "Linux local evidence consumer")
 class LocalBundleTests(BundleFixture, unittest.TestCase):
@@ -94,18 +171,41 @@ class LocalBundleTests(BundleFixture, unittest.TestCase):
                     source(bundle, descriptor, **fields)
                 self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
-    def sealed_job(self):
-        record = self.fixture.store.seal(OP)
-        directory = self.fixture.store.root / record["seal_id"]
-        files = {name: (directory / stored).read_bytes() for name, stored in
-                 (("evidence.zip", "evidence.zip"), ("evidence.manifest", "manifest.json"),
-                  ("evidence.seal", "seal.json"))}
-        status = dict(operation_id=OP, request_digest="a" * 64, lifecycle="TERMINAL",
-            phase="EXITED", outcome="SUCCEEDED", evidence="SEALED", event_seq=10,
-            seal_refs=[{key: record[key] for key in ("seal_id", "seal_sha256")}])
-        raw = consumer._json(dict(structuredContent=status, isError=False))
-        files["status.json"] = raw
-        return files, raw, record
+    def test_workspace_reports_must_belong_to_the_executed_edit(self):
+        for no_op in (False, True):
+            files, digest = self.workspace_job(no_op=no_op)
+            source = consumer._source(files, "test:instance", digest)
+            self.assertEqual(source["workspace"]["git_status"], "" if no_op else " M hello.txt\n?? generated.txt\n")
+        for change in (
+            dict(report={"relative_path": "other.txt"}), dict(edit={"validation_ref": "other"}),
+            dict(edit={"original_modified": 0}), dict(workspace={"validation_succeeded": 1}),
+            dict(facts={"source_commit": "b" * 40}), dict(facts={"inputs_stable": 1}),
+            dict(prefix="business-0123456789abcdef"), dict(omit=["workspace"]),
+            dict(omit=["workspace-result.json"]), dict(omit=["workspace-edit.json"]),
+            dict(omit=["workspace.patch"]), dict(omit=["workspace-final.patch"]),
+            dict(omit=["workspace", "workspace-result.json"]),
+            dict(omit=["workspace", "stages", "workspace-result.json", "workspace-edit.json"]),
+            dict(bindings={"source_commit": "b" * 40}),
+        ):
+            with self.subTest(change=change):
+                files, digest = self.workspace_job(**change)
+                with self.assertRaises(consumer.ArchiveError):
+                    consumer._source(files, "test:instance", digest)
+
+    def test_workspace_validation_requires_complete_successful_capture(self):
+        for change in (
+            dict(omit=["stages"]), dict(duplicate=True), dict(stage={"name": "other"}),
+            dict(stage={"outcome": "FAILED"}), dict(stage={"exit_code": 1}), dict(stage={"exit_code": False}),
+            dict(stage={"truncated": True}), dict(stage={"drain_incomplete": True}),
+            dict(stage={"bytes_retained": dict(stdout=False, stderr=3)}),
+            dict(stage={"bytes_seen": dict(stdout=0, stderr=4)}),
+            dict(stage={"bytes_discarded": dict(stdout=1, stderr=0)}),
+            dict(omit=["workspace-validation.stdout"]), dict(extra={"workspace-validation.stderr": b""}),
+        ):
+            with self.subTest(change=change):
+                files, digest = self.workspace_job(**change)
+                with self.assertRaises(consumer.ArchiveError):
+                    consumer._source(files, "test:instance", digest)
 
     def test_success_requires_the_original_frozen_execution_exit(self):
         snapshot = self.fixture.snapshot
@@ -1155,6 +1255,25 @@ class ArchiveTests(BundleFixture, unittest.TestCase):
             with self.assertRaises(consumer.LocalHandError):
                 self.archive()
         self.assertFalse(self.store.exists())
+
+    def test_read_version_preserves_workspace_boolean_types(self):
+        files, digest = self.workspace_job()
+        source = consumer._source(files, "test:local-hand", digest)
+        # Model a committed version with a self-consistent manifest and blob digests.
+        source["workspace"]["original_modified"] = 0
+        files["source.json"] = consumer._json(source)
+        binding = dict(schema_version="lh-artifact-request-v2", producer="test:local-hand",
+                       operation_id=OP, status_sha256=digest, token="d" * 32)
+        create, append, payloads = consumer._requests(binding, files)
+        with consumer._locked_store(self.store, create=True) as root:
+            with consumer._database(root, create=True) as ledger:
+                artifact = consumer._ensure_operation(ledger, create)
+                version = consumer._ensure_operation(ledger, append, payloads=payloads)
+        with self.assertRaises(consumer.ArchiveError) as caught:
+            consumer.read_version(self.store, artifact_id=artifact["result_ref"],
+                                  version_id=version["result_ref"], output=self.root / "read")
+        self.assertEqual(caught.exception.code, "INTEGRITY_FAILURE")
+        self.assertFalse((self.root / "read").exists())
 
     def test_workspace_source_and_before_after_are_bound_to_sealed_members(self):
         for valid in (True, False):
