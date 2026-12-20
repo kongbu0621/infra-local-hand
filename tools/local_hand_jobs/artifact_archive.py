@@ -286,6 +286,55 @@ def _status(raw, expected_sha256):
     return value
 
 
+def _verify_job_exit(archive, manifest, status):
+    """Check the original execution at the seal cutoff, before the sealing helper ran."""
+    from .evidence import (BROKER_EVENTS_NAME, DEFAULT_CHUNK, MAX_BROKER_EVENT_BYTES,
+                           STOP_PROOF_NAME, EvidenceError, QuiescenceProof, validate_frozen_events)
+    from .state import decode_object
+
+    operation = status["operation_id"]
+    cutoff = manifest["event_seq"]
+    # Older status exports can omit the last event number. When present it
+    # includes the later EVIDENCE_SEALED registration, not just EXECUTION_EXIT.
+    if "event_seq" in status and (type(status["event_seq"]) is not int or status["event_seq"] <= cutoff):
+        _fail("Job status does not follow the frozen execution", "INVALID_INPUT")
+    bindings = manifest["bindings"]
+    if "request_digest" in bindings and bindings["request_digest"] != status["request_digest"]:
+        _fail("Sealed request differs from the job status", "INVALID_INPUT")
+
+    def member(name, schema, maximum):
+        try:
+            info = archive.getinfo(name)
+        except KeyError:
+            _fail("Missing original job execution evidence", "INVALID_INPUT")
+        if info.file_size > maximum:
+            _fail("Job execution evidence exceeds its byte budget", "LIMIT_EXCEEDED")
+        value = _decode(archive.read(info))
+        if (value.get("schema_version") != schema or value.get("operation_id") != operation
+                or value.get("reconcile_id") is not None):
+            _fail("Sealed execution does not belong to the original job", "INVALID_INPUT")
+        return value
+
+    # The publisher bounds the event array alone. Allow the v1 envelope and
+    # the bounded operation ID outside that array, then check the original limit.
+    log = member(BROKER_EVENTS_NAME, "lh-evidence-events-v1", MAX_BROKER_EVENT_BYTES + 1024)
+    stopped = member(STOP_PROOF_NAME, "lh-evidence-stop-proof-v1", DEFAULT_CHUNK)
+    events = log.get("events")
+    if (type(log.get("event_seq")) is not int or log["event_seq"] != cutoff
+            or not isinstance(events, list) or not isinstance(stopped.get("proof"), dict)):
+        _fail("Incomplete frozen job execution", "INVALID_INPUT")
+    try:
+        validate_frozen_events(events, operation, None, cutoff)
+        proof = QuiescenceProof(**stopped["proof"])
+        last = events[-1]
+        exit_data = decode_object(last.get("data_json"))
+    except (EvidenceError, TypeError, ValueError, RecursionError):
+        _fail("Invalid frozen job execution", "INVALID_INPUT")
+    if (not proof.complete or not isinstance(proof.execution_id, str) or proof.event_seq != cutoff
+            or last.get("kind") != "EXECUTION_EXIT" or exit_data.get("outcome") != "SUCCEEDED"):
+        _fail("Sealed evidence does not confirm a successful original execution", "INVALID_INPUT")
+
+
 def _source(files, producer, status_sha256):
     from .evidence_client import verify_local_bundle
     status = _status(files["status.json"], status_sha256)
@@ -300,10 +349,11 @@ def _source(files, producer, status_sha256):
                   operation_id=status["operation_id"], request_digest=status["request_digest"],
                   status_sha256=status_sha256, outcome=status["outcome"], **seal)
     names = [m["name"] for m in manifest["members"] if m["name"].endswith("/workspace-result.json")]
-    if names:
-        if len(names) != 1:
-            _fail("Ambiguous workspace result in the sealed evidence")
-        with zipfile.ZipFile(io.BytesIO(files["evidence.zip"])) as archive:
+    with zipfile.ZipFile(io.BytesIO(files["evidence.zip"])) as archive:
+        _verify_job_exit(archive, manifest, status)
+        if names:
+            if len(names) != 1:
+                _fail("Ambiguous workspace result in the sealed evidence")
             if archive.getinfo(names[0]).file_size > 65536:
                 _fail("Workspace result exceeds its byte budget", "LIMIT_EXCEEDED")
             result = _decode(archive.read(names[0]))

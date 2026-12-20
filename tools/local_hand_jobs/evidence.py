@@ -29,6 +29,7 @@ DEFAULT_CHUNK = 64 * 1024
 MAX_CHUNK = 256 * 1024
 MANIFEST_NAME = "MANIFEST.json"
 BROKER_EVENTS_NAME = "BROKER_EVENTS.json"
+MAX_BROKER_EVENT_BYTES = 4 * 1024 * 1024
 STOP_PROOF_NAME = "STOP_PROOF.json"
 _ROLES = {"zip": "evidence.zip", "manifest": "manifest.json", "seal": "seal.json"}
 
@@ -58,6 +59,25 @@ def _safe_name(name: str) -> str:
 
 def _integer(value: int, maximum: int) -> bool:
     return type(value) is int and 0 <= value <= maximum
+
+
+def validate_frozen_events(events, operation_id, reconcile_id, event_seq):
+    """Check the ordered prefix shared by the publisher and completed-job reader."""
+    if not events:
+        raise EvidenceError("NOT_SEALED", "frozen ledger event contents are required")
+    if len(events) > 10000 or len(_json(events)) > MAX_BROKER_EVENT_BYTES:
+        raise EvidenceError("LIMIT_EXCEEDED", "frozen ledger event budget exceeded")
+    namespace = "reconcile" if reconcile_id else "job"
+    identity = reconcile_id or operation_id
+    previous = -1
+    for event in events:
+        if (not isinstance(event, dict) or not _integer(event.get("seq"), event_seq)
+                or event["seq"] <= previous or event.get("namespace") != namespace
+                or event.get("id") != identity):
+            raise EvidenceError("CONFLICT", "frozen ledger event identity or ordering differs")
+        previous = event["seq"]
+    if previous != event_seq:
+        raise EvidenceError("CONFLICT", "frozen ledger events do not reach their cutoff")
 
 
 def _same(st: os.stat_result) -> tuple[int, ...]:
@@ -448,21 +468,7 @@ class EvidenceStore:
                 raise EvidenceError("CONFLICT", "reserved manifest name")
         if len(_json(snapshot.bindings)) > DEFAULT_CHUNK:
             raise EvidenceError("LIMIT_EXCEEDED", "evidence bindings too large")
-        if not snapshot.broker_events:
-            raise EvidenceError("NOT_SEALED", "frozen ledger event contents are required")
-        if len(snapshot.broker_events) > 10000 or len(_json(snapshot.broker_events)) > 4 * 1024 * 1024:
-            raise EvidenceError("LIMIT_EXCEEDED", "frozen ledger event budget exceeded")
-        namespace = "reconcile" if snapshot.reconcile_id else "job"
-        identity = snapshot.reconcile_id or snapshot.operation_id
-        previous = -1
-        for event in snapshot.broker_events:
-            if (not isinstance(event, dict) or not _integer(event.get("seq"), snapshot.event_seq)
-                    or event["seq"] <= previous or event.get("namespace") != namespace
-                    or event.get("id") != identity):
-                raise EvidenceError("CONFLICT", "frozen ledger event identity or ordering differs")
-            previous = event["seq"]
-        if previous != snapshot.event_seq:
-            raise EvidenceError("CONFLICT", "frozen ledger events do not reach their cutoff")
+        validate_frozen_events(snapshot.broker_events, operation_id, snapshot.reconcile_id, snapshot.event_seq)
         # Detach mutable caller containers before subsequent comparison.
         return FrozenSnapshot(snapshot.operation_id, snapshot.event_seq, Path(snapshot.root),
                               tuple(sorted(snapshot.members)), snapshot.quiescence,

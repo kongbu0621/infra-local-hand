@@ -87,6 +87,12 @@ def _check_request(row, jobs):
         raise JobError("CONFLICT", "Invalid retained reconciliation request")
 
 
+def _field_digests(values):
+    # StateStore.update replaces whole top-level fields. Hash the JSON value to
+    # preserve types (false vs 0) without retaining logs or frozen snapshots.
+    return {name: hashlib.sha256(canonical_bytes(value)).digest() for name, value in values.items()}
+
+
 def _check_history(reader, tx, rows):
     """Compare the mutable status with the append-only events in one read snapshot."""
     jobs = {op: (owner, digest) for op, owner, digest in rows}
@@ -98,42 +104,37 @@ def _check_history(reader, tx, rows):
             raise JobError("CONFLICT", "Retained observation has no original job")
         raise JobError("LIMIT_EXCEEDED", "Retained observation inventory exceeds its budget")
 
-    # One ordered scan, retaining only status fields and a digest of each
-    # registration. Neither complete execution logs nor evidence bytes accumulate.
+    # Replay all fields, including ones omitted or redacted by Broker._view.
+    defaults = _field_digests(initial_status())
     history = {tuple(key): None for key in identities}
-    for namespace, identity, seq, kind, raw in tx.execute(
-            "SELECT namespace,id,seq,kind,data_json FROM events ORDER BY seq"):
+    for namespace, identity, seq, kind, observed_at, raw in tx.execute(
+            "SELECT namespace,id,seq,kind,observed_at,data_json FROM events ORDER BY seq"):
         key = (namespace, identity)
         if key not in history:
             raise JobError("CONFLICT", "Retained event has no operation")
         status = history[key]
+        if (status is None) != (kind == "ACCEPTED"):
+            raise JobError("CONFLICT", "Retained operation has an inconsistent acceptance history")
         if status is None:
-            if kind != "ACCEPTED":
-                raise JobError("CONFLICT", "Retained operation has no acceptance event")
-            status = history[key] = initial_status()
-            status["seals"] = _fingerprint([])
+            status = history[key] = defaults.copy()
         try:
             changes = decode_object(raw)
+            if kind == "EVIDENCE_SEALED":
+                if changes.get("evidence") != "SEALED" or not changes.get("seals"):
+                    raise JobError("CONFLICT", "Incomplete retained seal registration")
+            elif "seals" in changes:
+                raise JobError("CONFLICT", "Retained seal references changed outside registration")
+            changes.update(event_seq=seq, observed_at=observed_at)
+            status.update(_field_digests(changes))
         except (ValueError, TypeError, RecursionError) as error:
             raise JobError("CONFLICT", "Invalid retained event") from error
-        for field in ("lifecycle", "phase", "outcome", "evidence"):
-            if field in changes:
-                status[field] = changes[field]
-        if kind == "EVIDENCE_SEALED":
-            if changes.get("evidence") != "SEALED" or not changes.get("seals"):
-                raise JobError("CONFLICT", "Incomplete retained seal registration")
-            status["seals"] = _fingerprint(changes["seals"])
-        status["event_seq"] = seq
 
     headers = {}
     observations = {op: [] for op in jobs}
     for (namespace, identity), expected in history.items():
         row = reader.state.get(namespace, identity, tx)
         _check_request(row, jobs)
-        record = row["record"]
-        if (expected is None or type(record.get("event_seq")) is not int
-                or any(record.get(k) != v for k, v in expected.items() if k != "seals")
-                or _fingerprint(record.get("seals", [])) != expected["seals"]):
+        if _field_digests(row["record"]) != expected:
             raise JobError("CONFLICT", "Retained status differs from its durable events")
         view = reader._view(row)
         if namespace == "job":

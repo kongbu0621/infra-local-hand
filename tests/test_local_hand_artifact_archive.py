@@ -94,6 +94,84 @@ class LocalBundleTests(BundleFixture, unittest.TestCase):
                     source(bundle, descriptor, **fields)
                 self.assertEqual(raised.exception.code, "INVALID_INPUT")
 
+    def sealed_job(self):
+        record = self.fixture.store.seal(OP)
+        directory = self.fixture.store.root / record["seal_id"]
+        files = {name: (directory / stored).read_bytes() for name, stored in
+                 (("evidence.zip", "evidence.zip"), ("evidence.manifest", "manifest.json"),
+                  ("evidence.seal", "seal.json"))}
+        status = dict(operation_id=OP, request_digest="a" * 64, lifecycle="TERMINAL",
+            phase="EXITED", outcome="SUCCEEDED", evidence="SEALED", event_seq=10,
+            seal_refs=[{key: record[key] for key in ("seal_id", "seal_sha256")}])
+        raw = consumer._json(dict(structuredContent=status, isError=False))
+        files["status.json"] = raw
+        return files, raw, record
+
+    def test_success_requires_the_original_frozen_execution_exit(self):
+        snapshot = self.fixture.snapshot
+        exit_event = snapshot.broker_events[-1]
+        # All of these archives have valid ZIP, manifest and seal digests.
+        # Only the successful original execution can support the supplied status.
+        for case, event, digest in (
+            ("success", exit_event, "a" * 64),
+            ("failed", dict(exit_event, data_json='{"outcome":"FAILED"}'), "a" * 64),
+            ("cancelled", dict(exit_event, data_json='{"outcome":"CANCELLED"}'), "a" * 64),
+            ("unknown", dict(exit_event, data_json='{"outcome":"UNKNOWN"}'), "a" * 64),
+            ("no outcome", dict(exit_event, data_json='{}'), "a" * 64),
+            ("ambiguous", dict(exit_event, data_json='{"outcome":"FAILED","outcome":"SUCCEEDED"}'), "a" * 64),
+            ("wrong event", dict(exit_event, kind="OBSERVATION_EXIT"), "a" * 64),
+            ("different request", exit_event, "b" * 64),
+        ):
+            with self.subTest(case=case):
+                self.fixture.snapshot = replace(snapshot, broker_events=(event,), bindings={"request_digest": digest})
+                files, raw, record = self.sealed_job()
+                if case == "success":
+                    self.assertEqual(consumer._source(files, "test:local-hand", consumer._sha(raw))["seal_id"],
+                                     record["seal_id"])
+                else:
+                    with self.assertRaises(consumer.ArchiveError):
+                        consumer._source(files, "test:local-hand", consumer._sha(raw))
+
+    def test_sealed_execution_members_must_match_the_original_job_and_cutoff(self):
+        from local_hand_jobs import evidence
+        encode = evidence._json
+        for case, member, change in (
+            ("log owner", "events", lambda log: log.update(operation_id="different")),
+            ("round", "events", lambda log: log.update(reconcile_id="other-round")),
+            ("cutoff type", "events", lambda log: log.update(event_seq=7.0)),
+            ("namespace", "events", lambda log: log["events"][0].update(namespace="reconcile")),
+            ("last event", "events", lambda log: log["events"][0].update(seq=6)),
+            ("proof owner", "proof", lambda stop: stop.update(operation_id="other")),
+            ("proof cutoff", "proof", lambda stop: stop["proof"].update(event_seq=8)),
+            ("writer flag", "proof", lambda stop: stop["proof"].update(writers_stopped=1)),
+        ):
+            def inconsistent(value):
+                if isinstance(value, dict) and member in value and value.get("schema_version") in (
+                        "lh-evidence-events-v1", "lh-evidence-stop-proof-v1"):
+                    value = json.loads(encode(value))
+                    change(value)
+                return encode(value)
+
+            with self.subTest(case=case):
+                # Introduce the inconsistency before the store computes any digests.
+                with mock.patch.object(evidence, "_json", inconsistent):
+                    files, raw, record = self.sealed_job()
+                verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
+                    operation_id=OP, seal_id=record["seal_id"], seal_sha256=record["seal_sha256"])
+                with self.assertRaises(consumer.ArchiveError) as raised:
+                    consumer._source(files, "test:local-hand", consumer._sha(raw))
+                self.assertEqual(raised.exception.code, "INVALID_INPUT")
+
+    def test_status_sequence_when_present_must_follow_the_frozen_exit(self):
+        for seq in (True, 7.5, 6, 7):
+            with self.subTest(seq=seq):
+                status = dict(operation_id=OP, request_digest="a" * 64, lifecycle="TERMINAL",
+                    phase="EXITED", outcome="SUCCEEDED", evidence="SEALED", event_seq=seq,
+                    seal_refs=[{k: self.descriptor[k] for k in ("seal_id", "seal_sha256")}])
+                raw = consumer._json(status)
+                with self.assertRaises(consumer.ArchiveError):
+                    consumer._source({**self.raw, "status.json": raw}, "test:local-hand", consumer._sha(raw))
+
     def test_seal_reference_fields_cannot_supply_verifier_arguments(self):
         reference = {key: self.descriptor[key] for key in ("seal_id", "seal_sha256")}
         for extra in ({"operation_id": OP}, {"reconcile_id": None}, {"maximum": 1024}):

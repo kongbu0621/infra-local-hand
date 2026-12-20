@@ -88,6 +88,14 @@ ZIP, external manifest, seal, original status response and source information.
 For `workspace.edit`, the ZIP includes the patch, before/after bytes and fixed
 validation output. Nothing in the bundle is executed or applied.
 
+The consumer checks the job ID and event cutoff in `BROKER_EVENTS.json` and
+`STOP_PROOF.json`. The frozen log must end with the original job's
+`EXECUTION_EXIT` reporting `SUCCEEDED`, and the stop proof must be complete.
+When the status includes `event_seq`, it must be later than the frozen exit
+because seal registration happens afterwards. A request digest in the seal's
+bindings must match the status. Older exports may omit these optional fields.
+Keep the original files if the status conflicts with the frozen execution.
+
 A reconciliation has its own outcome and seal. Query the job without
 `reconcile_id`. A status with a top-level `reconcile_id` or a verified bundle
 for a reconciliation is rejected before staging. The same check runs on
@@ -95,7 +103,8 @@ resume, read-back and recovery checkpoint verification. If an older build
 archived a reconciliation as a job, keep the store intact and check the
 original job record separately. You can still read or resume a valid job in
 the same store. A recovery checkpoint covers the entire store and fails if
-it contains a misclassified reconciliation. The consumer does not rewrite it.
+it contains a misclassified reconciliation or an unconfirmed job success.
+The consumer does not rewrite it.
 
 Install a verified `infra-artifact-ledger` wheel alongside this package in an
 independent Python 3.12 environment. This integration uses the public

@@ -50,7 +50,11 @@ def decode_object(raw):
 
 
 def initial_status():
-    return {"lifecycle": "ACCEPTED", "outcome": "PENDING", "evidence": "STAGING", "phase": "QUEUED"}
+    # StateStore.update supplies event_seq and observed_at from the inserted event.
+    return {"lifecycle": "ACCEPTED", "outcome": "PENDING", "evidence": "STAGING",
+            "phase": "QUEUED", "cancel_requested": False, "business_started": False,
+            "helper_started": False, "side_effects": "UNOBSERVED", "exit_proof": None,
+            "gaps": [], "outputs": {}}
 
 
 class StateStore:
@@ -227,9 +231,7 @@ class StateStore:
             "SELECT namespace,id FROM operations ORDER BY rowid").fetchall()]
 
     def insert(self, tx, namespace, identity, parent, principal, digest, request, plan, reserved_bytes):
-        record = {**initial_status(), "cancel_requested": False, "business_started": False,
-                  "helper_started": False, "side_effects": "UNOBSERVED", "exit_proof": None,
-                  "gaps": [], "outputs": {}, "observed_at": time.time(), "event_seq": 0}
+        record = {**initial_status(), "observed_at": time.time(), "event_seq": 0}
         tx.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?)", (
             namespace, identity, parent, principal, digest, encoded(request), encoded(plan),
             reserved_bytes, encoded(record)))

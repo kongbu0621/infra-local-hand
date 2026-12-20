@@ -147,7 +147,12 @@ class RetainedReadbackTests(unittest.TestCase):
                                (encoded(record), namespace, identity))
 
             for change in (dict(seals=[], evidence="STAGING"), dict(outcome="CANCELLED"),
-                           dict(phase="QUEUED"), dict(lifecycle="ACCEPTED"), dict(event_seq=True)):
+                           dict(phase="QUEUED"), dict(lifecycle="ACCEPTED"), dict(event_seq=True),
+                           dict(business_started=not original["business_started"]), dict(helper_started=False),
+                           dict(side_effects="CHANGED"), dict(gaps=["unrecorded gap"]),
+                           dict(exit_proof=None), dict(observed_at=0), dict(cancel_requested=0),
+                           dict(outputs={"prepared_ref": "other"}), dict(unregistered=True),
+                           dict(frozen_snapshot={}), dict(gaps=None)):
                 with self.subTest(namespace=namespace, change=change):
                     altered = dict(original, **change)
                     replace(altered)
@@ -155,9 +160,19 @@ class RetainedReadbackTests(unittest.TestCase):
                         with self.assertRaises(JobError) as caught:
                             self.capture()
                         self.assertEqual(caught.exception.code, "CONFLICT")
-                        self.assertEqual(self.state.get(namespace, identity)["record"], altered)
+                        self.assertEqual(encoded(self.state.get(namespace, identity)["record"]), encoded(altered))
                     finally:
                         replace(original)
+            with self.subTest(namespace=namespace, missing="gaps"):
+                incomplete = dict(original)
+                del incomplete["gaps"]
+                replace(incomplete)
+                try:
+                    with self.assertRaises(JobError) as caught:
+                        self.capture()
+                    self.assertEqual(caught.exception.code, "CONFLICT")
+                finally:
+                    replace(original)
             self.assertEqual(events, self.f.state.events(namespace, identity))
         self.assertEqual(self.capture(), baseline)
         self.assertEqual(self.f.manager.started, starts)
