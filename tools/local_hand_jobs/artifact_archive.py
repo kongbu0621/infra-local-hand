@@ -270,14 +270,303 @@ def _status(raw, expected_sha256):
             or value.get("phase") != "EXITED" or value.get("outcome") != "SUCCEEDED"
             or value.get("evidence") != "SEALED"):
         _fail("Only completed SUCCEEDED / SEALED tasks are supported", "INVALID_INPUT")
+    # A successful reconciliation shares the job's ID and request digest,
+    # even if the job was cancelled. Only the job may populate this archive.
+    if "reconcile_id" in value:
+        _fail("Use the original job status without reconcile_id for archival", "INVALID_INPUT")
+    # A sealed status exposes the publication helper's proof. The ZIP records
+    # the earlier business exit, whose helper can have a different exit code.
+    if "exit_proof" in value:
+        proof = value["exit_proof"]
+        if (not isinstance(proof, dict)
+                or not all(proof.get(k) is True for k in ("future_start_blocked", "tree_exited", "writers_stopped"))
+                or any(proof.get(k, True) is not True for k in ("collectors_stopped", "effects_checked"))
+                or type(proof.get("exit_code", 0)) is not int or proof.get("exit_code", 0) != 0):
+            _fail("Status does not confirm successful evidence publication", "INVALID_INPUT")
     _identity(value.get("operation_id"))
     _digest(value.get("request_digest"))
     refs = value.get("seal_refs")
     if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict):
         _fail("Exactly one trusted seal reference is required")
-    _identity(refs[0].get("seal_id"))
-    _digest(refs[0].get("seal_sha256"))
+    if set(refs[0]) != {"seal_id", "seal_sha256"}:
+        _fail("Expected only seal_id and seal_sha256 in the seal reference", "INVALID_INPUT")
+    _identity(refs[0]["seal_id"])
+    _digest(refs[0]["seal_sha256"])
     return value
+
+
+def _business_intent(events, operation, execution):
+    """Follow the original broker's intent even when the launch receipt was lost."""
+    from .state import decode_object
+
+    intent_seen = False
+    for event in events:
+        kind = event["kind"]
+        if kind not in ("EXECUTION_INTENT", "LAUNCH_ENQUEUED"):
+            continue
+        change = decode_object(event["data_json"])
+        if kind == "EXECUTION_INTENT":
+            if change["phase"] == "PREFLIGHT" and not intent_seen:
+                continue
+            if intent_seen or change["phase"] != "BUSINESS":
+                _fail("Unexpected execution phase in the original job", "INVALID_INPUT")
+            # Historical grants can be expired. Only compare the recorded identities.
+            if "execution_budget" in change:
+                budget = change["execution_budget"]
+                grant = budget["grants"]["business"]
+                if (any(item["namespace"] != "job" or item["operation_id"] != operation
+                        or item["record_id"] != operation for item in (budget, grant))
+                        or grant["execution_id"] != execution or grant["phase"] != "business"):
+                    _fail("Business grant belongs to another execution", "INVALID_INPUT")
+            intent_seen = True
+        if intent_seen:
+            handle = change["handles"]["business"]
+            if (not isinstance(handle, dict) or handle.get("execution_id") != execution
+                    or handle.get("job_key", operation) != operation or handle.get("phase", "business") != "business"):
+                _fail("Business execution differs from the recorded job", "INVALID_INPUT")
+    if not intent_seen:
+        _fail("Missing original business intent", "INVALID_INPUT")
+
+
+def _verify_business_result(archive, manifest, status, events, stopped, data):
+    from .contract import UUID_PATTERN, canonical_bytes
+    from .evidence import BROKER_EVENTS_NAME, STOP_PROOF_NAME
+    from .result_reader import MAX_RESULT_BYTES, result_name
+    from .state import decode_object
+
+    operation = status["operation_id"]
+    execution = f"job-{operation}-business"
+    name = result_name(execution)
+    members = {m["name"] for m in manifest["members"]} - {BROKER_EVENTS_NAME, STOP_PROOF_NAME}
+    # Compact v1 exports may only record the exit and an opaque proof ID.
+    # A recognizable broker ID must always identify this job's business phase.
+    if (stopped.execution_id != execution
+            and re.fullmatch(rf"(?:job|reconcile)-{UUID_PATTERN}-.+", stopped.execution_id)):
+        _fail("Stop proof belongs to a different execution", "INVALID_INPUT")
+    if any(obj.get(key, True) is not True for obj in (status, data)
+           for key in ("business_started", "helper_started")):
+        _fail("Original business execution was not confirmed", "INVALID_INPUT")
+    if (not any(e.get("kind") in ("ACCEPTED", "EXECUTION_INTENT", "LAUNCH_ENQUEUED") for e in events)
+            and "runner_result" not in data and "exit_proof" not in data and name not in members):
+        return
+
+    _business_intent(events, operation, execution)
+    proof, result = data["exit_proof"], data["runner_result"]
+    if (stopped.execution_id != execution or data["phase"] != "AWAITING_SEAL"
+            or not isinstance(proof, dict) or proof.get("state") != "EXITED"
+            or proof.get("execution_id", execution) != execution
+            or not all(proof.get(key) is True for key in ("future_start_blocked", "tree_exited",
+                       "collectors_stopped", "writers_stopped", "effects_checked"))):
+        _fail("Original business exit proof is inconsistent", "INVALID_INPUT")
+    if (not isinstance(result, dict) or canonical_bytes(proof["result"]) != canonical_bytes(result)
+            or result.get("outcome") != "SUCCEEDED" or result.get("business_started") is not True
+            or result.get("execution_id", execution) != execution or result.get("phase", "business") != "business"
+            or result.get("effects_checked", True) is not True):
+        _fail("Sealed result differs from the original execution", "INVALID_INPUT")
+
+    declared = result["evidence_snapshot"]["members"]
+    if not isinstance(declared, list) or len(declared) != len(members) or set(declared) != members:
+        _fail("Sealed files differ from the business result", "INVALID_INPUT")
+    bindings = result.get("bindings", {})
+    if not isinstance(bindings, dict):
+        _fail("Invalid business result bindings", "INVALID_INPUT")
+    if "prepared" in result:
+        # Broker._complete adds these two facts after a successful ledger.prepare.
+        bindings = dict(bindings, prepared_ref="prepared-" + operation, source_operation_id=operation)
+    if canonical_bytes(bindings) != canonical_bytes(manifest["bindings"]):
+        _fail("Sealed bindings differ from the business result", "INVALID_INPUT")
+
+    # A verified business success can survive a later helper reporting error.
+    # Compare the exact result file, never a preflight or reconciliation file.
+    verified = proof.get("helper_result_verified", False)
+    if type(verified) is not bool or ("execution_id" in result and name not in members):
+        _fail("Incomplete business result evidence", "INVALID_INPUT")
+    if verified:
+        if (result.get("execution_id") != execution
+                or result.get("phase") != "business" or result.get("effects_checked") is not True):
+            _fail("Missing verified business result", "INVALID_INPUT")
+    elif type(proof.get("exit_code")) is not int or proof["exit_code"] != 0:
+        _fail("Helper failure has no verified business result", "INVALID_INPUT")
+    if name in members:
+        if archive.getinfo(name).file_size > MAX_RESULT_BYTES:
+            _fail("Business result exceeds its byte budget", "LIMIT_EXCEEDED")
+        stored = decode_object(archive.read(name).decode("utf-8"))
+        if canonical_bytes(stored) != canonical_bytes(result):
+            _fail("Sealed business file differs from the recorded result", "INVALID_INPUT")
+    return result
+
+
+def _verify_published_status(archive, status, manifest, data, business):
+    from .evidence import validate_prepared_payload
+    from .evidence_client import validate_prepared_source
+    from .ledger_jobs import validate_ledger_success
+    from .registry import prepared_output
+
+    # Only compare observations present in the retained export. Reconciliation
+    # summaries and the status timestamp can legitimately change after sealing.
+    effects = [_json(obj["side_effects"]) for obj in (status, data, business or {}) if "side_effects" in obj]
+    if len(set(effects)) > 1:
+        _fail("Status differs from the observed business effects", "INVALID_INPUT")
+
+    bindings = manifest["bindings"]
+    expected = {}
+    if "prepared_ref" in bindings or "source_operation_id" in bindings:
+        facts = None if business is None else business.get("prepared")
+        if business is not None and not isinstance(facts, dict):
+            _fail("Missing sealed preparation result", "INVALID_INPUT")
+        try:
+            expected = prepared_output(status["operation_id"], manifest, facts)
+            validate_prepared_payload(bindings, manifest["members"], (business or {}).get("execution_id"))
+            if "prepared-source.zip" in archive.namelist():
+                info = archive.getinfo("prepared-source.zip")
+                with io.BytesIO(archive.read(info)) as raw:
+                    raw.size = info.file_size
+                    validate_prepared_source(raw, bindings, business)
+        except JobError as error:
+            if error.code == "LIMIT_EXCEEDED":
+                _fail("Prepared source exceeds its inventory budget", "LIMIT_EXCEEDED")
+            _fail("Prepared output differs from its sealed source or payload", "INVALID_INPUT")
+    if "outputs" in status and _json(status["outputs"]) != _json(expected):
+        _fail("Status outputs differ from the sealed job", "INVALID_INPUT")
+    try:
+        validate_ledger_success(status["operation_id"], business, members=manifest["members"])
+    except (KeyError, ValueError, TypeError):
+        _fail("Ledger stages differ from the sealed result", "INVALID_INPUT")
+
+
+def _verify_workspace_validation(checks, members, prefix):
+    if len(checks) != 1:
+        _fail("Expected one fixed workspace validation", "INVALID_INPUT")
+    check = checks[0]
+    if (check.get("outcome") != "SUCCEEDED" or type(check.get("exit_code")) is not int
+            or check["exit_code"] != 0 or check.get("truncated") is not False
+            or check.get("drain_incomplete") is not False):
+        _fail("Workspace validation did not complete successfully", "INVALID_INPUT")
+    sizes = {stream: members[prefix + "workspace-validation." + stream]["size"]
+             for stream in ("stdout", "stderr")}
+    if (any(_json(check.get(key)) != _json(sizes) for key in ("bytes_seen", "bytes_retained"))
+            or _json(check.get("bytes_discarded")) != _json(dict(stdout=0, stderr=0))):
+        _fail("Workspace validation logs differ from the recorded capture", "INVALID_INPUT")
+
+
+def _workspace_source(archive, manifest, business):
+    """Bind the edit before validation to the same execution's final report."""
+    members = {m["name"]: m for m in manifest["members"]}
+    names = [name for name in members if name.rsplit("/", 1)[-1] == "workspace-result.json"]
+    checks = []
+    if business is not None:
+        stages = business.get("stages", [])
+        if not isinstance(stages, list) or any(not isinstance(stage, dict) for stage in stages):
+            _fail("Invalid recorded business stages", "INVALID_INPUT")
+        checks = [stage for stage in stages if stage.get("name") == "workspace-validation"]
+        if not names and (checks or "workspace" in business or any(
+                name.endswith(("/workspace-edit.json", "/workspace-validation.stdout",
+                               "/workspace-validation.stderr")) for name in members)):
+            _fail("Missing workspace result for the executed edit", "INVALID_INPUT")
+    if not names:
+        return None
+    if len(names) != 1 or "/" not in names[0]:
+        _fail("Ambiguous workspace result in the sealed evidence")
+    prefix = names[0].rsplit("/", 1)[0] + "/"
+
+    def report(name):
+        member = prefix + name
+        if members[member]["size"] > 65536:
+            _fail("Workspace report exceeds its byte budget", "LIMIT_EXCEEDED")
+        return _decode(archive.read(member))
+
+    result = report("workspace-result.json")
+    if (result.get("schema_version") != "lh-workspace-edit-v1"
+            or result.get("scope") != "TASK_OWNED_COPY"
+            or result.get("original_modified") is not False
+            or any(result.get(key) is not True for key in ("read_back_verified",
+                "validation_succeeded", "edited_file_unchanged_by_validation"))):
+        _fail("Workspace result does not describe a validated private edit")
+    if (not isinstance(result.get("source_commit"), str)
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", result["source_commit"]) is None
+            or any(not isinstance(result.get(key), str) or not result[key]
+                   for key in ("source_ref", "relative_path", "validation_ref"))):
+        _fail("Workspace source or validation identity is invalid")
+    for label in ("before", "after"):
+        member = members.get(prefix + "workspace-" + label + ".txt")
+        if member is None or member["sha256"] != result.get(label + "_sha256"):
+            _fail("Workspace before/after binding differs from the manifest")
+
+    if business is not None:
+        execution = "job-" + manifest["operation_id"] + "-business"
+        if (prefix != "business-" + _sha(execution.encode())[:16] + "/"
+                or _json(business.get("workspace")) != _json(result)
+                or business["facts"]["source_commit"] != result["source_commit"]
+                or business["facts"]["inputs_stable"] is not True
+                or not isinstance(result.get("git_status"), str)):
+            _fail("Workspace report differs from the executed edit", "INVALID_INPUT")
+        # Validation may create other files. Preserve both patches for the consumer.
+        if any(prefix + name not in members for name in ("workspace.patch", "workspace-final.patch")):
+            _fail("Missing workspace patch evidence", "INVALID_INPUT")
+        _verify_workspace_validation(checks, members, prefix)
+    if manifest["bindings"].get("source_commit", result["source_commit"]) != result["source_commit"]:
+        _fail("Workspace source differs from sealed bindings", "INVALID_INPUT")
+    if business is not None or prefix + "workspace-edit.json" in members:
+        added = {"validation_succeeded", "edited_file_unchanged_by_validation", "git_status"}
+        original = {key: value for key, value in result.items() if key not in added}
+        if _json(report("workspace-edit.json")) != _json(original):
+            _fail("Workspace edit differs from its final report", "INVALID_INPUT")
+    return result
+
+
+def _verify_job_exit(archive, manifest, status):
+    """Check the original execution at the seal cutoff, before the sealing helper ran."""
+    from .evidence import (BROKER_EVENTS_NAME, DEFAULT_CHUNK, MAX_BROKER_EVENT_BYTES,
+                           STOP_PROOF_NAME, EvidenceError, QuiescenceProof, validate_frozen_events)
+    from .state import decode_object
+
+    operation = status["operation_id"]
+    cutoff = manifest["event_seq"]
+    # Older status exports can omit the last event number. When present it
+    # includes the later EVIDENCE_SEALED registration, not just EXECUTION_EXIT.
+    if "event_seq" in status and (type(status["event_seq"]) is not int or status["event_seq"] <= cutoff):
+        _fail("Job status does not follow the frozen execution", "INVALID_INPUT")
+    bindings = manifest["bindings"]
+    if "request_digest" in bindings and bindings["request_digest"] != status["request_digest"]:
+        _fail("Sealed request differs from the job status", "INVALID_INPUT")
+
+    def member(name, schema, maximum):
+        try:
+            info = archive.getinfo(name)
+        except KeyError:
+            _fail("Missing original job execution evidence", "INVALID_INPUT")
+        if info.file_size > maximum:
+            _fail("Job execution evidence exceeds its byte budget", "LIMIT_EXCEEDED")
+        value = _decode(archive.read(info))
+        if (value.get("schema_version") != schema or value.get("operation_id") != operation
+                or value.get("reconcile_id") is not None):
+            _fail("Sealed execution does not belong to the original job", "INVALID_INPUT")
+        return value
+
+    # The publisher bounds the event array alone. Allow the v1 envelope and
+    # the bounded operation ID outside that array, then check the original limit.
+    log = member(BROKER_EVENTS_NAME, "lh-evidence-events-v1", MAX_BROKER_EVENT_BYTES + 1024)
+    stopped = member(STOP_PROOF_NAME, "lh-evidence-stop-proof-v1", DEFAULT_CHUNK)
+    events = log.get("events")
+    if (type(log.get("event_seq")) is not int or log["event_seq"] != cutoff
+            or not isinstance(events, list) or not isinstance(stopped.get("proof"), dict)):
+        _fail("Incomplete frozen job execution", "INVALID_INPUT")
+    try:
+        validate_frozen_events(events, operation, None, cutoff)
+        proof = QuiescenceProof(**stopped["proof"])
+        last = events[-1]
+        exit_data = decode_object(last.get("data_json"))
+    except (EvidenceError, TypeError, ValueError, RecursionError):
+        _fail("Invalid frozen job execution", "INVALID_INPUT")
+    if (not proof.complete or not isinstance(proof.execution_id, str) or proof.event_seq != cutoff
+            or last.get("kind") != "EXECUTION_EXIT" or exit_data.get("outcome") != "SUCCEEDED"):
+        _fail("Sealed evidence does not confirm a successful original execution", "INVALID_INPUT")
+    try:
+        business = _verify_business_result(archive, manifest, status, events, proof, exit_data)
+        _verify_published_status(archive, status, manifest, exit_data, business)
+        return _workspace_source(archive, manifest, business)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        _fail("Invalid original business execution evidence", "INVALID_INPUT")
 
 
 def _source(files, producer, status_sha256):
@@ -285,36 +574,18 @@ def _source(files, producer, status_sha256):
     status = _status(files["status.json"], status_sha256)
     seal = status["seal_refs"][0]
     manifest = verify_local_bundle(files["evidence.zip"], files["evidence.manifest"],
-        files["evidence.seal"], operation_id=status["operation_id"], **seal)
+        files["evidence.seal"], operation_id=status["operation_id"],
+        seal_id=seal["seal_id"], seal_sha256=seal["seal_sha256"])
+    # The verified manifest also binds the seal's reconciliation identity.
+    if manifest.get("reconcile_id") is not None:
+        _fail("Reconciliation evidence cannot be archived as a job result", "INVALID_INPUT")
     source = dict(schema_version="lh-artifact-source-v1", producer=_identity(producer),
                   operation_id=status["operation_id"], request_digest=status["request_digest"],
                   status_sha256=status_sha256, outcome=status["outcome"], **seal)
-    names = [m["name"] for m in manifest["members"] if m["name"].endswith("/workspace-result.json")]
-    if names:
-        if len(names) != 1:
-            _fail("Ambiguous workspace result in the sealed evidence")
-        with zipfile.ZipFile(io.BytesIO(files["evidence.zip"])) as archive:
-            if archive.getinfo(names[0]).file_size > 65536:
-                _fail("Workspace result exceeds its byte budget", "LIMIT_EXCEEDED")
-            result = _decode(archive.read(names[0]))
-            if (result.get("schema_version") != "lh-workspace-edit-v1"
-                    or result.get("scope") != "TASK_OWNED_COPY"
-                    or result.get("original_modified") is not False
-                    or any(result.get(key) is not True for key in ("read_back_verified",
-                        "validation_succeeded", "edited_file_unchanged_by_validation"))):
-                _fail("Workspace result does not describe a validated private edit")
-            if (not isinstance(result.get("source_commit"), str)
-                    or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", result["source_commit"]) is None
-                    or any(not isinstance(result.get(key), str) or not result[key]
-                           for key in ("source_ref", "relative_path", "validation_ref"))):
-                _fail("Workspace source or validation identity is invalid")
-            prefix = names[0].rsplit("/", 1)[0] + "/"
-            for label in ("before", "after"):
-                member = next((m for m in manifest["members"]
-                               if m["name"] == prefix + "workspace-" + label + ".txt"), None)
-                if member is None or member["sha256"] != result.get(label + "_sha256"):
-                    _fail("Workspace before/after binding differs from the manifest")
-            source["workspace"] = result
+    with zipfile.ZipFile(io.BytesIO(files["evidence.zip"])) as archive:
+        workspace = _verify_job_exit(archive, manifest, status)
+        if workspace is not None:
+            source["workspace"] = workspace
     return source
 
 
@@ -543,6 +814,14 @@ def _check_new_task(root, producer, operation_id):
                     _fail("This task already has a committed operation; restore its original requests")
 
 
+def _same_source(left, right):
+    # Python dictionary equality treats JSON false and 0 (or true and 1) as equal.
+    try:
+        return _json(left) == _json(right)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _load_version(ledger, artifact_id, version_id):
     artifact = ledger.get_record("artifact", _identity(artifact_id))
     version = ledger.get_record("version", _identity(version_id))
@@ -567,7 +846,8 @@ def _load_version(ledger, artifact_id, version_id):
             _fail("Archived bytes differ from their version", "INTEGRITY_FAILURE")
         files[name] = raw
     source = _decode(files["source.json"])
-    if _source(files, source.get("producer"), source.get("status_sha256")) != source:
+    expected = _source(files, source.get("producer"), source.get("status_sha256"))
+    if not _same_source(expected, source):
         _fail("Archived source binding differs from its evidence", "INTEGRITY_FAILURE")
     expected_ref = "local-hand:" + source["producer"] + ":" + source["operation_id"]
     if version["external_source_refs"] != [expected_ref]:
@@ -631,8 +911,8 @@ def archive_result(store, *, producer, status_path, status_sha256, evidence_dir)
             from .evidence import _open_root
             with _open_root(root / name, os.geteuid()):
                 old = _decode(_read(root / name / "source.json", LIMITS["source.json"]))
-            if ({k: v for k, v in old.items() if k != "status_sha256"}
-                    != {k: v for k, v in source.items() if k != "status_sha256"}):
+            if not _same_source({k: v for k, v in old.items() if k != "status_sha256"},
+                                {k: v for k, v in source.items() if k != "status_sha256"}):
                 _fail("This task is already bound to different evidence")
         else:
             _check_new_task(root, producer, operation_id)

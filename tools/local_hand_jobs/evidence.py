@@ -29,6 +29,7 @@ DEFAULT_CHUNK = 64 * 1024
 MAX_CHUNK = 256 * 1024
 MANIFEST_NAME = "MANIFEST.json"
 BROKER_EVENTS_NAME = "BROKER_EVENTS.json"
+MAX_BROKER_EVENT_BYTES = 4 * 1024 * 1024
 STOP_PROOF_NAME = "STOP_PROOF.json"
 _ROLES = {"zip": "evidence.zip", "manifest": "manifest.json", "seal": "seal.json"}
 
@@ -58,6 +59,62 @@ def _safe_name(name: str) -> str:
 
 def _integer(value: int, maximum: int) -> bool:
     return type(value) is int and 0 <= value <= maximum
+
+
+def validate_prepared_payload(bindings, members, execution_id=None):
+    """Check the wheel bytes already hashed while writing or verifying the ZIP."""
+    if not isinstance(bindings, dict) or "prepared_ref" not in bindings:
+        return
+    from .result_reader import result_name
+
+    # Compact manager exports may omit the file pair and the helper file.
+    helper = result_name(execution_id) if isinstance(execution_id, str) else None
+    require_files = any(m["name"] == helper for m in members)
+    payload = {m["name"]: m["sha256"] for m in members
+               if m["name"] in ("prepared-wheel.whl", "prepared-source.zip")}
+    if (require_files or payload) and (
+            len(payload) != 2 or payload["prepared-wheel.whl"] != bindings.get("wheel_digest")):
+        raise EvidenceError("CONFLICT", "Prepared payload is missing or differs from the wheel digest")
+
+
+def _ledger_exit(snapshot):
+    from .state import decode_object
+
+    if (snapshot.reconcile_id is not None or not isinstance(snapshot.bindings, dict)
+            or not {"source_digest", "prepared_ref"}.intersection(snapshot.bindings)):
+        return {}
+    try:
+        return decode_object(snapshot.broker_events[-1]["data_json"])
+    except (KeyError, ValueError, TypeError, RecursionError):
+        raise EvidenceError("CONFLICT", "invalid Ledger exit record") from None
+
+
+def _check_prepared_source(fd, snapshot, maximum, result):
+    """Verify and copy from the same descriptor, covered by the caller's final fstat."""
+    from .evidence_client import _StableArchiveReader, validate_prepared_source
+
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        validate_prepared_source(_StableArchiveReader(stream, maximum), snapshot.bindings, result)
+    os.lseek(fd, 0, os.SEEK_SET)
+
+
+def validate_frozen_events(events, operation_id, reconcile_id, event_seq):
+    """Check the ordered prefix shared by the publisher and completed-job reader."""
+    if not events:
+        raise EvidenceError("NOT_SEALED", "frozen ledger event contents are required")
+    if len(events) > 10000 or len(_json(events)) > MAX_BROKER_EVENT_BYTES:
+        raise EvidenceError("LIMIT_EXCEEDED", "frozen ledger event budget exceeded")
+    namespace = "reconcile" if reconcile_id else "job"
+    identity = reconcile_id or operation_id
+    previous = -1
+    for event in events:
+        if (not isinstance(event, dict) or not _integer(event.get("seq"), event_seq)
+                or event["seq"] <= previous or event.get("namespace") != namespace
+                or event.get("id") != identity):
+            raise EvidenceError("CONFLICT", "frozen ledger event identity or ordering differs")
+        previous = event["seq"]
+    if previous != event_seq:
+        raise EvidenceError("CONFLICT", "frozen ledger events do not reach their cutoff")
 
 
 def _same(st: os.stat_result) -> tuple[int, ...]:
@@ -448,21 +505,7 @@ class EvidenceStore:
                 raise EvidenceError("CONFLICT", "reserved manifest name")
         if len(_json(snapshot.bindings)) > DEFAULT_CHUNK:
             raise EvidenceError("LIMIT_EXCEEDED", "evidence bindings too large")
-        if not snapshot.broker_events:
-            raise EvidenceError("NOT_SEALED", "frozen ledger event contents are required")
-        if len(snapshot.broker_events) > 10000 or len(_json(snapshot.broker_events)) > 4 * 1024 * 1024:
-            raise EvidenceError("LIMIT_EXCEEDED", "frozen ledger event budget exceeded")
-        namespace = "reconcile" if snapshot.reconcile_id else "job"
-        identity = snapshot.reconcile_id or snapshot.operation_id
-        previous = -1
-        for event in snapshot.broker_events:
-            if (not isinstance(event, dict) or not _integer(event.get("seq"), snapshot.event_seq)
-                    or event["seq"] <= previous or event.get("namespace") != namespace
-                    or event.get("id") != identity):
-                raise EvidenceError("CONFLICT", "frozen ledger event identity or ordering differs")
-            previous = event["seq"]
-        if previous != snapshot.event_seq:
-            raise EvidenceError("CONFLICT", "frozen ledger events do not reach their cutoff")
+        validate_frozen_events(snapshot.broker_events, operation_id, snapshot.reconcile_id, snapshot.event_seq)
         # Detach mutable caller containers before subsequent comparison.
         return FrozenSnapshot(snapshot.operation_id, snapshot.event_seq, Path(snapshot.root),
                               tuple(sorted(snapshot.members)), snapshot.quiescence,
@@ -576,7 +619,11 @@ class EvidenceStore:
             raise EvidenceError("CONFLICT", "evidence store root detached from publication lock")
 
     def _seal_locked(self, operation_id: str, *, register: bool, store_fd: int) -> dict:
+        from .ledger_jobs import validate_ledger_success
+
         snapshot = self._snapshot(operation_id)
+        exit_data = _ledger_exit(snapshot)
+        result = exit_data.get("runner_result")
         virtual_members = {
             BROKER_EVENTS_NAME: _json({"schema_version": "lh-evidence-events-v1",
                 "operation_id": operation_id, "reconcile_id": snapshot.reconcile_id,
@@ -631,6 +678,8 @@ class EvidenceStore:
                                     original = os.fstat(source)
                                     if _same(original) != inventory[name]:
                                         raise EvidenceError("CONFLICT", "frozen evidence member changed")
+                                    if name == "prepared-source.zip" and "prepared_ref" in snapshot.bindings:
+                                        _check_prepared_source(source, snapshot, self.max_source_bytes, result)
                                     with archive.open(info, "w", force_zip64=True) as output:
                                         while block := os.read(source, DEFAULT_CHUNK):
                                             copied += len(block)
@@ -646,6 +695,12 @@ class EvidenceStore:
                                 info.external_attr = (stat.S_IFREG | 0o600) << 16
                                 archive.writestr(info, data)
                                 entries.append({"name": name, "size": len(data), "sha256": _hash(data)})
+                            validate_prepared_payload(snapshot.bindings, entries, snapshot.quiescence.execution_id)
+                            if exit_data.get("outcome") == "SUCCEEDED":
+                                try:
+                                    validate_ledger_success(operation_id, result, members=entries)
+                                except (KeyError, ValueError, TypeError):
+                                    raise EvidenceError("CONFLICT", "Ledger stages differ from the sealed result") from None
                             manifest = {"schema_version": "lh-evidence-manifest-v1",
                                         "operation_id": operation_id, "seal_id": seal_id,
                                         "event_seq": snapshot.event_seq, "complete": True,

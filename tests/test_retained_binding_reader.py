@@ -208,7 +208,7 @@ class RetainedBindingReaderTests(unittest.TestCase):
                 self.assertTrue(broker.read_only)
                 principal = Principal('owner', frozenset(TOOL_SCOPES.values()))
                 result = broker.call('lh_job_status', {'operation_id': OP}, principal)
-                self.assertEqual('original-digest', result['request_digest'])
+                self.assertEqual(fixture.original_digest, result['request_digest'])
                 with self.assertRaises(JobError):
                     broker.call('lh_job_submit', {}, principal)
             finally:

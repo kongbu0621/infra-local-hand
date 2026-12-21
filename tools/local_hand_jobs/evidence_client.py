@@ -92,16 +92,21 @@ class _StableArchiveReader:
 
 
 def _validate_directory(raw: _StableArchiveReader, expected_count: int, maximum_count: int) -> None:
+    if not _integer(expected_count, 2**53 - 1):
+        raise EvidenceError("CONFLICT", "archive member count is not an integer")
+    if expected_count > maximum_count:
+        raise EvidenceError("LIMIT_EXCEEDED", "archive member count exceeds budget")
+    if _directory_count(raw, maximum_count) != expected_count:
+        raise EvidenceError("CONFLICT", "archive directory member count mismatch")
+
+
+def _directory_count(raw, maximum_count: int) -> int:
     """Bound actual central entries before the standard ZIP parser allocates them.
 
     This is an allocation preflight. ZipFile and the manifest/member validators
     still check the archive. Fixed headers are read incrementally; optional member
     metadata is skipped rather than accumulated. ZIP64 local headers are unchanged.
     """
-    if not _integer(expected_count, 2**53 - 1):
-        raise EvidenceError("CONFLICT", "archive member count is not an integer")
-    if expected_count > maximum_count:
-        raise EvidenceError("LIMIT_EXCEEDED", "archive member count exceeds budget")
     raw.seek(max(0, raw.size - 65535 - 22))
     tail_start = raw.tell()
     tail = raw.read(65535 + 22)
@@ -161,8 +166,58 @@ def _validate_directory(raw: _StableArchiveReader, expected_count: int, maximum_
             raise EvidenceError("CONFLICT", "archive directory member exceeds its bytes")
         raw.seek(extra, os.SEEK_CUR)
         remaining -= extra
-    if found != total or found != expected_count:
+    if found != total:
         raise EvidenceError("CONFLICT", "archive directory member count mismatch")
+    return found
+
+
+def validate_prepared_source(raw, bindings, result):
+    """Reconstruct the admitted Git inventory without extracting or running any file."""
+    from .ledger_jobs import (MAX_MANIFEST_FILES, LedgerPlanError, git_blob_hasher,
+                              manifest_digest, validate_prepared_observation)
+
+    try:
+        count = _directory_count(raw, MAX_MANIFEST_FILES)
+        blobs, files = {}, {}
+        with zipfile.ZipFile(raw) as source:
+            # The fixed helper writes ZIP_STORED. Bound all declared bytes before
+            # opening the first member, including on historical reads.
+            infos = source.infolist()
+            if not count or len(infos) != count or sum(info.file_size for info in infos) > raw.size:
+                raise EvidenceError("CONFLICT", "invalid prepared source inventory")
+            for info in infos:
+                name = info.filename
+                if (not name or name != info.orig_filename or name in blobs or "\\" in name
+                        or any(part in ("", ".", "..") for part in name.split("/"))
+                        or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
+                        or info.flag_bits & 1 or info.compress_type != zipfile.ZIP_STORED
+                        or info.file_size != info.compress_size):
+                    raise EvidenceError("CONFLICT", "invalid prepared source member")
+                git, digest = git_blob_hasher(info.file_size), hashlib.sha256()
+                size = 0
+                with source.open(info) as member:
+                    while block := member.read(DEFAULT_CHUNK):
+                        size += len(block)
+                        git.update(block)
+                        digest.update(block)
+                if size != info.file_size:
+                    raise EvidenceError("CONFLICT", "incomplete prepared source member")
+                blobs[name] = git.hexdigest()
+                files["source/" + name] = digest.hexdigest()
+        if manifest_digest(blobs) != bindings.get("source_digest"):
+            raise EvidenceError("CONFLICT", "prepared source differs from its admitted digest")
+        if isinstance(result, dict) and "execution_id" in result:
+            prepared = result["prepared"]
+            validate_prepared_observation(prepared, bindings, result["facts"])
+            recorded = {k: v for k, v in prepared["files"].items() if k.startswith("source/")}
+            if prepared["source_blobs"] != blobs or recorded != files:
+                raise EvidenceError("CONFLICT", "prepared source differs from its execution")
+    except EvidenceError:
+        raise
+    except LedgerPlanError:
+        raise EvidenceError("CONFLICT", "prepared installation differs from its execution") from None
+    except (ValueError, TypeError, KeyError, zipfile.BadZipFile, RuntimeError):
+        raise EvidenceError("CONFLICT", "invalid prepared source archive") from None
 
 
 def _validate_compression(raw: _StableArchiveReader, info: zipfile.ZipInfo) -> None:
@@ -525,7 +580,7 @@ class EvidenceClient:
             raise EvidenceError("CONFLICT", "evidence chunk digest or size mismatch")
         return data, result["total_size"]
 
-    def _seal(self, artifact: dict) -> dict:
+    def _seal(self, artifact: dict, *, raw: bytes | bytearray | None = None) -> dict:
         digest = artifact.get("seal_sha256")
         seal_id = artifact.get("seal_id")
         operation_id = artifact.get("operation_id")
@@ -535,7 +590,10 @@ class EvidenceClient:
                 or not isinstance(operation_id, str) or not operation_id
                 or reconcile_id is not None and (not isinstance(reconcile_id, str) or not reconcile_id)):
             raise EvidenceError("CONFLICT", "external seal binding is missing")
-        raw, total = self._chunk(seal_id + ".seal", digest, 0, DEFAULT_CHUNK)
+        if raw is None:
+            raw, total = self._chunk(seal_id + ".seal", digest, 0, DEFAULT_CHUNK)
+        else:
+            total = len(raw)
         if total != len(raw) or total > DEFAULT_CHUNK or _hash(raw) != digest:
             raise EvidenceError("CONFLICT", "external seal digest or size mismatch")
         seal = _decode_json(raw)
@@ -641,6 +699,42 @@ class EvidenceClient:
                         digest.update(block)
                 if read_size != member["size"] or digest.hexdigest() != member["sha256"]:
                     raise EvidenceError("CONFLICT", "archive member digest mismatch")
+
+    def verify_retained(self, files: dict) -> None:
+        """Stream one catalog group against its registered seal, without writing files."""
+        def verify_stream(item, saved=None):
+            digest = hashlib.sha256()
+            offset = 0
+            while True:
+                data, total = self._chunk(item["artifact_id"], item["sha256"], offset,
+                                          self.chunk_size, item["size"])
+                digest.update(data)
+                if saved is not None:
+                    saved.extend(data)
+                offset += len(data)
+                if offset == total:
+                    break
+            if digest.hexdigest() != item["sha256"]:
+                raise EvidenceError("CONFLICT", "Retained artifact full-byte digest differs")
+
+        # Only the bounded seal is retained. Do not trust a catalog and a
+        # matching chunk stream to certify each other.
+        if not _integer(files["seal"]["size"], DEFAULT_CHUNK):
+            raise EvidenceError("LIMIT_EXCEEDED", "External seal exceeds its byte budget")
+        raw = bytearray()
+        verify_stream(files["seal"], raw)
+        seal = self._seal(files["zip"], raw=raw)
+        for item in files.values():
+            if (not _integer(item.get("event_seq"), 2**53 - 1)
+                    or item["event_seq"] != seal["event_seq"]):
+                raise EvidenceError("CONFLICT", "Retained evidence sequence differs from the seal")
+        # _seal already verified the ZIP descriptor. Also bind the external
+        # manifest before transferring either payload.
+        manifest = next(entry for entry in seal["artifacts"] if entry["role"] == "manifest")
+        if _descriptor(manifest, 2**53 - 1) != _descriptor(files["manifest"], 2**53 - 1):
+            raise EvidenceError("CONFLICT", "Retained manifest differs from the seal")
+        verify_stream(files["zip"])
+        verify_stream(files["manifest"])
 
     def download(self, artifact: dict, writer: BoundedWriter) -> Path:
         descriptor = _descriptor(artifact, writer.max_bytes)

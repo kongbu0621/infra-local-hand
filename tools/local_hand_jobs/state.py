@@ -41,6 +41,22 @@ def _finite_number(text):
     return value
 
 
+def decode_object(raw):
+    value = json.loads(raw, object_pairs_hook=_unique_pairs,
+                       parse_constant=_finite_number, parse_float=_finite_number)
+    if not isinstance(value, dict):
+        raise ValueError
+    return value
+
+
+def initial_status():
+    # StateStore.update supplies event_seq and observed_at from the inserted event.
+    return {"lifecycle": "ACCEPTED", "outcome": "PENDING", "evidence": "STAGING",
+            "phase": "QUEUED", "cancel_requested": False, "business_started": False,
+            "helper_started": False, "side_effects": "UNOBSERVED", "exit_proof": None,
+            "gaps": [], "outputs": {}}
+
+
 class StateStore:
     """One SQLite ledger; callers hold a transaction through an admission decision.
 
@@ -204,12 +220,7 @@ class StateStore:
                 # Match the unambiguous, finite JSON produced by encoded().
                 # Silent duplicate-key replacement or float overflow must not
                 # turn damaged persistent state into a trusted observation.
-                result[name] = json.loads(result.pop(name + "_json"),
-                                          object_pairs_hook=_unique_pairs,
-                                          parse_constant=_finite_number,
-                                          parse_float=_finite_number)
-                if not isinstance(result[name], dict):
-                    raise ValueError
+                result[name] = decode_object(result.pop(name + "_json"))
         except (ValueError, TypeError, RecursionError) as exc:
             self.healthy = False
             raise JobError("IO_UNCERTAIN", "Ledger record integrity is unresolved") from exc
@@ -220,10 +231,7 @@ class StateStore:
             "SELECT namespace,id FROM operations ORDER BY rowid").fetchall()]
 
     def insert(self, tx, namespace, identity, parent, principal, digest, request, plan, reserved_bytes):
-        record = {"lifecycle": "ACCEPTED", "outcome": "PENDING", "evidence": "STAGING",
-                  "phase": "QUEUED", "cancel_requested": False, "business_started": False,
-                  "helper_started": False, "side_effects": "UNOBSERVED", "exit_proof": None,
-                  "gaps": [], "outputs": {}, "observed_at": time.time(), "event_seq": 0}
+        record = {**initial_status(), "observed_at": time.time(), "event_seq": 0}
         tx.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?,?,?)", (
             namespace, identity, parent, principal, digest, encoded(request), encoded(plan),
             reserved_bytes, encoded(record)))

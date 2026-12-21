@@ -16,7 +16,7 @@ import uuid
 from .contract import DISABLED_JOB_KINDS, JobError, Principal, validate_submit, validate_tool_args
 from . import bootstrap_roots, budget, diagnostics, manager_binding as bindings
 from .resources import ResourceManager
-from .state import LedgerBusy, encoded
+from .state import LedgerBusy, decode_object, encoded
 
 
 def thaw(value):
@@ -25,6 +25,53 @@ def thaw(value):
     if isinstance(value, (tuple, list)):
         return [thaw(item) for item in value]
     return value
+
+
+def _matches_ledger_execution(row, result):
+    from .ledger_jobs import KINDS, validate_ledger_success
+
+    if row["namespace"] != "job":
+        return True
+    kind = row["request"]["kind"]
+    if kind not in KINDS or kind == "host.inspect":
+        return True
+    try:
+        plan = row["plan"]["execution"]
+        if not isinstance(result, dict) or plan["kind"] != kind:
+            return False
+        validate_ledger_success(row["id"], result, plan=plan)
+    except (KeyError, ValueError, TypeError, IndexError):
+        return False
+    return True
+
+
+def _matches_preparation(row, prepared, bound):
+    """Recheck a full helper result against its own stored plan, including after restart."""
+    from .ledger_jobs import manifest_digest, validate_prepared_observation
+    from .result_reader import result_name
+
+    result = row["record"].get("runner_result", {})
+    if not isinstance(result, dict) or not isinstance(prepared, dict):
+        return False
+    if "execution_id" not in result:
+        return True  # Compact manager result, without the fixed helper's inventory.
+    execution = f"job-{row['id']}-business"
+    try:
+        plan = row["plan"]["execution"]
+        facts = result["facts"]
+        validate_prepared_observation(prepared, bound, facts)
+        return (result["execution_id"] == execution
+                and {result_name(execution), "prepared-wheel.whl", "prepared-source.zip"}
+                <= set(result["evidence_snapshot"]["members"])
+                and all(prepared[key] == plan["prepared"][key] for key in
+                        ("root", "source_root", "build_python", "runtime_python", "wheel", "source_commit"))
+                and prepared["bindings"] == result["prepared"]["bindings"]
+                and prepared["files"] == result["prepared"]["files"]
+                and prepared["source_blobs"] == plan["source"]["blobs"]
+                and bound["source_digest"] == manifest_digest(plan["source"]["blobs"])
+                and facts["cache_digest"] == manifest_digest(plan["build_cache"]["files"]))
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def phase_plan(row, phase, grant, *, allocation=None, observation=None, parent=None, evidence_store_root=None,
@@ -62,6 +109,34 @@ def phase_plan(row, phase, grant, *, allocation=None, observation=None, parent=N
 
 
 REPORT_DURABILITY_GAP = "Verified business result retained; helper exit leaves report durability unresolved"
+BUSINESS_EFFECTS_GAP = "Side effects require independent reconciliation"
+PUBLICATION_RECOVERY_GAP = "Business result retained; evidence publication requires recovery"
+
+
+def _exited_evidence_gaps(tx, row):
+    """Preserve the observed reason, even if an earlier restart obscured it."""
+    record = row["record"]
+    gaps = record.get("gaps", [])
+    if gaps == [PUBLICATION_RECOVERY_GAP]:
+        if record["evidence"] == "SEALED" and record["business_outcome"] == "UNKNOWN":
+            return [BUSINESS_EFFECTS_GAP]
+        if record["evidence"] == "DURABILITY_UNKNOWN":
+            event = tx.execute("SELECT data_json FROM events WHERE namespace=? AND id=? "
+                               "AND kind='EVIDENCE_UNCERTAIN' ORDER BY seq DESC LIMIT 1",
+                               (row["namespace"], row["id"])).fetchone()
+            if event is not None:
+                try:
+                    previous = decode_object(event["data_json"])
+                except (TypeError, ValueError, RecursionError):
+                    return gaps
+                reasons = previous.get("gaps")
+                if (previous.get("phase") == "EXITED" and previous.get("outcome") == record["business_outcome"]
+                        and previous.get("evidence") == record["evidence"]
+                        and isinstance(previous.get("exit_proof"), dict)
+                        and encoded(previous["exit_proof"]) == encoded(record.get("exit_proof"))
+                        and isinstance(reasons, list) and reasons and all(isinstance(g, str) for g in reasons)):
+                    return reasons
+    return gaps or [PUBLICATION_RECOVERY_GAP]
 
 
 SCOPES = {
@@ -126,7 +201,15 @@ class Broker:
             return
         record, plan = row["record"], row["plan"]
         prepared = record.get("prepared_facts")
-        if prepared and record["evidence"] == "SEALED" and record["outcome"] == "SUCCEEDED":
+        outcome = record["outcome"]
+        if (outcome == "SUCCEEDED" and record["evidence"] == "SEALED"
+                and not _matches_ledger_execution(row, record.get("runner_result"))):
+            # An inconsistent historical PASS must not satisfy a prerequisite
+            # or let an older PASS become the latest observation.
+            outcome = "UNKNOWN"
+        # Keep conflicting historical results queryable without granting a new use.
+        if (prepared and record["evidence"] == "SEALED" and outcome == "SUCCEEDED"
+                and _matches_preparation(row, prepared, record.get("runner_result", {}).get("bindings"))):
             self.registry.register_prepared(prepared["prepared_ref"], prepared)
             try:
                 current_expected = thaw(self.policy.expected(prepared["profile_ref"]))
@@ -161,7 +244,7 @@ class Broker:
         self.registry.register_evidence({
             "evidence_id": f"{row['id']}-{record['event_seq']}", "operation_id": row["id"], "kind": row["request"]["kind"],
             "profile_ref": row["request"]["profile_ref"], "owner": row["principal"],
-            "observed_at": int(observed_at), "event_seq": observation_seq, "outcome": record["outcome"],
+            "observed_at": int(observed_at), "event_seq": observation_seq, "outcome": outcome,
             "evidence_state": record["evidence"], "prepared_ref": row["request"]["inputs"].get("prepared_ref", "prepared-" + row["id"]),
             "suite": row["request"]["inputs"].get("suite"), "expected": row["request"]["expected"],
             "bindings": bindings, "coverage": record.get("runner_result", {}).get("coverage", "PASS"),
@@ -512,8 +595,13 @@ class Broker:
                         # The original execution was already observed and
                         # frozen before sealing. Recovery uncertainty belongs
                         # to the evidence helper, not that durable result.
-                        changes.update(outcome=record["business_outcome"],
-                                       gaps=["Business result retained; evidence publication requires recovery"])
+                        changes.update(outcome=record["business_outcome"], gaps=[PUBLICATION_RECOVERY_GAP])
+                        if record["phase"] == "EXITED":
+                            changes["gaps"] = _exited_evidence_gaps(tx, row)
+                            # There is no live phase to reattach. Retain the first
+                            # recovery barrier without spending an event on every restart.
+                            if all(record.get(k) == v for k, v in changes.items()):
+                                continue
                     if record["phase"] == "EVIDENCE":
                         changes["evidence"] = "DURABILITY_UNKNOWN"
                     if record["phase"] in ("PREFLIGHT", "BUSINESS", "RECONCILE", "EVIDENCE"):
@@ -1175,21 +1263,33 @@ class Broker:
                 publication = result.get("seal_record", result.get("publication"))
                 if publication is None:
                     publication = result.get("evidence_publication")
-                if (proof.get("exit_code") != 0 or not isinstance(publication, dict)
-                        or publication.get("complete") is not True
-                        or publication.get("operation_id") != row["parent"]
-                        or publication.get("reconcile_id") != (identity if namespace == "reconcile" else None)
-                        or proof.get("collectors_stopped") is not True or proof.get("writers_stopped") is not True):
+                changes = None
+                gap = "Supervised evidence publication is not durably confirmed"
+                if (type(proof.get("exit_code")) is int and proof["exit_code"] == 0
+                        and proof.get("effects_checked") is True and proof.get("collectors_stopped") is True
+                        and proof.get("writers_stopped") is True and isinstance(publication, dict)):
+                    try:
+                        changes = self._seal_changes(row, publication, record["business_outcome"])
+                    except JobError as error:
+                        # Retain a contradictory publication as unresolved. Polling
+                        # this same exited helper again cannot repair its payload.
+                        gap = "Evidence registration rejected: " + error.code
+                if changes is None:
                     self.state.update(tx, namespace, identity, "EVIDENCE_UNCERTAIN", {
                         "phase": "EXITED", "lifecycle": "RECONCILE_REQUIRED", "evidence": "DURABILITY_UNKNOWN",
                         "outcome": record.get("business_outcome", "UNKNOWN"),
                         "exit_proof": thaw(proof),
-                        "gaps": ["Supervised evidence publication is not durably confirmed"]})
+                        "gaps": [gap]})
                     return
+                # The earlier supervisor uncertainty stays in the event history.
+                # Proof of publication resolves it, but cannot verify business effects.
+                unresolved = record["business_outcome"] == "UNKNOWN"
+                changes["gaps"] = [BUSINESS_EFFECTS_GAP] if unresolved else []
                 self.state.update(tx, namespace, identity, "EVIDENCE_HELPER_EXIT", {
-                    "phase": "EXITED", "lifecycle": "RECONCILE_REQUIRED" if record["business_outcome"] == "UNKNOWN" else "TERMINAL", "outcome": record["business_outcome"],
+                    "phase": "EXITED", "lifecycle": "RECONCILE_REQUIRED" if unresolved else "TERMINAL",
+                    "outcome": record["business_outcome"],
                     "exit_proof": thaw(proof)})
-                self._register_seal(tx, publication)
+                self.state.update(tx, namespace, identity, "EVIDENCE_SEALED", changes)
                 original = record.get("business_exit_proof", {})
                 if original.get("effects_checked") is True:
                     self._release(tx, row, original)
@@ -1229,6 +1329,11 @@ class Broker:
                 elif effects_checked:
                     expected_exit = 0 if outcome == "SUCCEEDED" else 1
                     publication_uncertain = proof.get("exit_code") != expected_exit
+            if outcome == "SUCCEEDED" and not _matches_ledger_execution(row, result):
+                # Preserve contradictory observations as evidence, without
+                # publishing success or releasing the business resource barrier.
+                outcome, effects_checked, publication_uncertain = "UNKNOWN", False, False
+                proof = dict(proof, effects_checked=False)
             snapshot = result.get("evidence_snapshot")
             will_seal = self.evidence is not None and isinstance(snapshot, dict) and not record["cancel_requested"]
             self.state.update(tx, namespace, identity, "EXECUTION_EXIT", {
@@ -1241,7 +1346,7 @@ class Broker:
                 "side_effects": result.get("side_effects", "CHECKED" if effects_checked else "UNOBSERVED"),
                 "gaps": ([REPORT_DURABILITY_GAP]
                          if publication_uncertain else [] if effects_checked else
-                         ["Side effects require independent reconciliation"])})
+                         [BUSINESS_EFFECTS_GAP])})
             if will_seal:
                 updated = self.state.get(namespace, identity, tx)["record"]
                 proof_fields = {"execution_id": record["handles"][record["phase"].lower()]["execution_id"],
@@ -1440,14 +1545,21 @@ class Broker:
         row = self.state.get(namespace, identity, tx)
         if row is None:
             raise JobError("NOT_FOUND", "Seal has no operation")
-        if row["parent"] != seal["operation_id"]:
-            raise JobError("CONFLICT", "Seal operation differs from its reconciliation parent")
-        if seal.get("complete") is not True:
-            raise JobError("NOT_SEALED", "Seal publication is incomplete")
         if row["record"]["phase"] != "EXITED":
             raise JobError("NOT_SEALED", "Operation writers have not become quiescent")
+        changes = self._seal_changes(row, seal, row["record"]["outcome"])
+        self.state.update(tx, namespace, identity, "EVIDENCE_SEALED", changes)
+
+    @staticmethod
+    def _seal_changes(row, seal, outcome):
+        """Validate the proposed registration without publishing a catalog entry."""
+        rid = row["id"] if row["namespace"] == "reconcile" else None
+        if row["parent"] != seal.get("operation_id") or seal.get("reconcile_id") != rid:
+            raise JobError("CONFLICT", "Seal operation differs from its reconciliation parent")
+        if seal.get("complete") is not True or not seal.get("seal_id"):
+            raise JobError("NOT_SEALED", "Seal publication is incomplete")
         frozen = row["record"].get("frozen_snapshot", {})
-        if frozen and (seal["event_seq"] != frozen["event_seq"] or seal.get("bindings", {}) != frozen.get("bindings", {})):
+        if frozen and (seal.get("event_seq") != frozen["event_seq"] or seal.get("bindings", {}) != frozen.get("bindings", {})):
             raise JobError("CONFLICT", "Seal differs from its frozen observation")
         seals = list(row["record"].get("seals", []))
         if any(item["seal_id"] == seal["seal_id"] for item in seals):
@@ -1456,22 +1568,25 @@ class Broker:
         changes = {"evidence": "SEALED", "seals": seals, "outputs": {},
                    "gaps": [gap for gap in row["record"].get("gaps", []) if gap != REPORT_DURABILITY_GAP]}
         result = row["record"].get("runner_result", {})
-        if namespace == "job" and row["request"]["kind"] == "ledger.prepare" and row["record"]["outcome"] == "SUCCEEDED":
+        if outcome == "SUCCEEDED" and not _matches_ledger_execution(row, result):
+            raise JobError("CONFLICT", "Ledger helper differs from the admitted execution")
+        if row["namespace"] == "job" and row["request"]["kind"] == "ledger.prepare" and outcome == "SUCCEEDED":
+            from .registry import Registry, prepared_output
+
             facts = result.get("prepared")
             if not isinstance(facts, dict):
                 raise JobError("NOT_SEALED", "Preparation output is incomplete")
-            ref = "prepared-" + row["id"]
-            bindings = facts.get("bindings", {})
-            required = ("source_digest", "wheel_digest", "installed_payload_digest", "runtime_digest", "environment_fingerprint")
-            if any(not isinstance(bindings.get(name), str) or len(bindings[name]) != 64 for name in required):
-                raise JobError("NOT_SEALED", "Preparation digest bindings are incomplete")
+            changes["outputs"] = prepared_output(row["id"], seal, facts)
+            if not _matches_preparation(row, facts, seal["bindings"]):
+                raise JobError("CONFLICT", "Prepared inventory differs from the admitted execution")
+            ref = changes["outputs"]["prepared_ref"]
             facts = dict(facts, prepared_ref=ref, owner=row["principal"], profile_ref=row["request"]["profile_ref"],
                          expected=row["request"]["expected"], outcome="SUCCEEDED", evidence_state="SEALED", sealed=True, seal=seal["seal_id"])
+            # The catalog is populated after commit. Check admission here without
+            # publishing anything or changing the original recorded runner facts.
+            Registry.validate_prepared(ref, facts)
             changes["prepared_facts"] = facts
-            changes["outputs"] = {"schema_version": "lh-prepared-output-v1", "prepared_ref": ref,
-                "source_commit": facts["source_commit"], "bindings": {name: bindings[name] for name in required},
-                "source_operation_id": row["id"], "seal_ref": seal["seal_id"]}
-        self.state.update(tx, namespace, identity, "EVIDENCE_SEALED", changes)
+        return changes
 
     def is_registered(self, seal_id, digest):
         with self.state.transaction() as tx:

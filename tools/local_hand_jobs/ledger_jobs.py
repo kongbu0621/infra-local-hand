@@ -20,6 +20,9 @@ SCRIPT_BLOBS = {
     "tests/installed_snapshot_walkthrough.py": "347e07b6c32042ddf10bebb0ddfab45c703c0c14",
 }
 BUILD_REQUIREMENTS = ("setuptools==84.0.0", "wheel==0.48.0", "packaging==26.3")
+BUILD_PYTHON = "build-venv/bin/python"
+RUNTIME_PYTHON = "runtime-venv/bin/python"
+MAX_MANIFEST_FILES = 20000
 SUITES = {"a1_resources": 8, "a1_response_boundaries": 1,
           "a2_snapshot_resources": 7, "a2_semantic_resources": 4}
 KINDS = ("host.inspect", "ledger.prepare", "ledger.test.source", "ledger.test.resources",
@@ -84,8 +87,8 @@ def build_plan(request, profile, prepared=None, prerequisites=()):
     if kind == "ledger.prepare" and source.get("commit") != SOURCE_COMMIT:
         raise LedgerPlanError("Ledger source baseline mismatch")
     source_copy = _join(roots["work"], "source")
-    build_python = _join(roots["work"], "build-venv/bin/python") if kind == "ledger.prepare" else prepared.get("build_python")
-    runtime_python = _join(roots["work"], "runtime-venv/bin/python") if kind == "ledger.prepare" else prepared.get("runtime_python")
+    build_python = _join(roots["work"], BUILD_PYTHON) if kind == "ledger.prepare" else prepared.get("build_python")
+    runtime_python = _join(roots["work"], RUNTIME_PYTHON) if kind == "ledger.prepare" else prepared.get("runtime_python")
     if kind.startswith("ledger.") and kind != "ledger.prepare":
         for key in ("root", "source_root", "build_python", "runtime_python", "wheel"):
             _path(prepared.get(key))
@@ -211,12 +214,184 @@ def bounded_regular_bytes(path, maximum):
         _close_input(descriptor, original_error)
 
 
+def git_blob_hasher(size):
+    return hashlib.sha1(b"blob " + str(size).encode() + b"\0")
+
+
+def manifest_digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def interpreter_check_name(python):
+    return "temp-" + hashlib.sha256(python.encode()).hexdigest()[:12]
+
+
+# The v1 export records stages, not the private command line or job kind.
+_PREPARE_STAGES = ("create-build-venv", "create-runtime-venv", "install-build-cache",
+                   "build-wheel", "install-wheel", "inspect-runtime")
+_FOLLOWUP_STAGES = (("source-unittest", "source-compile"), ("a1-installed", "a2-installed-local"),
+                    ("nas-roundtrip",), *((suite,) for suite in SUITES))
+
+
+def _successful_capture(stage):
+    if (stage.get("outcome") != "SUCCEEDED" or type(stage.get("exit_code")) is not int
+            or stage["exit_code"] != 0 or stage.get("truncated") is not False
+            or stage.get("drain_incomplete") is not False):
+        raise LedgerPlanError("unsuccessful Ledger stage")
+    for key in ("bytes_seen", "bytes_retained", "bytes_discarded"):
+        sizes = stage.get(key)
+        if (not isinstance(sizes, dict) or set(sizes) != {"stdout", "stderr"}
+                or any(type(size) is not int or size < 0 for size in sizes.values())):
+            raise LedgerPlanError("invalid Ledger capture counters")
+    if stage["bytes_seen"] != stage["bytes_retained"] or any(stage["bytes_discarded"].values()):
+        raise LedgerPlanError("incomplete Ledger capture")
+
+
+def _ledger_commands(result, execution, preparing, plan):
+    stages = result.get("stages")
+    if (result.get("execution_id") != execution or result.get("phase", "business") != "business"
+            or result.get("outcome") != "SUCCEEDED" or result.get("effects_checked") is not True
+            or result.get("business_started") is not True or result.get("helper_started") is not True
+            or not isinstance(stages, list) or not stages or len(stages) > 9
+            or any(not isinstance(s, dict) or not isinstance(s.get("name"), str) for s in stages)):
+        raise LedgerPlanError("invalid Ledger helper result")
+    names = tuple(s["name"] for s in stages)
+    probes = tuple(i for i, name in enumerate(names) if re.fullmatch(r"temp-[0-9a-f]{12}", name))
+    commands = tuple(name for i, name in enumerate(names) if i not in probes)
+    # Early helpers omitted both the phase field and all probe observations.
+    legacy = "phase" not in result and not probes
+    programs = (_PREPARE_STAGES,) if preparing else _FOLLOWUP_STAGES
+    positions = (0, 3, 6) if preparing else (0,)
+    if len(set(names)) != len(names) or commands not in programs or (not legacy and probes != positions):
+        raise LedgerPlanError("incomplete or out-of-order Ledger stages")
+    if plan is not None:
+        expected, checked = [], set()
+        for command in plan["stages"]:
+            python = command["argv"][0]
+            if not legacy and python not in checked:
+                expected.append(interpreter_check_name(python))
+                checked.add(python)
+            expected.append(command["name"])
+        if names != tuple(expected) or preparing != (plan["kind"] == "ledger.prepare"):
+            raise LedgerPlanError("Ledger stages differ from the admitted program")
+    return commands, legacy
+
+
+def _ledger_logs(stages, execution, declared, members, legacy):
+    prefix = "business-" + hashlib.sha256(execution.encode()).hexdigest()[:16] + "/"
+    logs = {}
+    for stage in stages:
+        _successful_capture(stage)
+        for stream, size in stage["bytes_retained"].items():
+            logs[prefix + stage["name"] + "." + stream] = size
+    recorded = {name for name in declared if name.startswith(prefix) and name.endswith((".stdout", ".stderr"))}
+    if legacy:
+        recorded = {name for name in recorded if not name.startswith(prefix + "temp-")}
+    if recorded != logs.keys():
+        raise LedgerPlanError("Ledger logs differ from the stage list")
+    if members is not None:
+        actual = {item["name"]: item["size"] for item in members}
+        if any(actual.get(name) != size for name, size in logs.items()):
+            raise LedgerPlanError("Ledger stage log differs from capture")
+
+
+def validate_ledger_success(operation, result, *, plan=None, members=None):
+    """Cross-check a fixed helper's success against the stored plan or exported logs."""
+    from .result_reader import result_name
+
+    if not isinstance(result, dict):
+        return
+    bindings, facts = result.get("bindings", {}), result.get("facts", {})
+    preparing = "prepared" in result
+    if plan is None and not (preparing or isinstance(facts, dict) and "prepared_digest" in facts
+                             or isinstance(bindings, dict) and "source_digest" in bindings and "wheel_digest" in bindings):
+        return
+    execution = f"job-{operation}-business"
+    helper = result_name(execution)
+    snapshot = result.get("evidence_snapshot")
+    declared = snapshot.get("members", []) if isinstance(snapshot, dict) else []
+    if not isinstance(declared, list) or any(not isinstance(name, str) for name in declared):
+        raise LedgerPlanError("invalid Ledger file list")
+    # Compact managers have no fixed helper observation or stage transcript.
+    if helper not in declared and not any(key in result for key in ("execution_id", "facts", "stages")):
+        return
+    if helper not in declared or len(set(declared)) != len(declared):
+        raise LedgerPlanError("missing or ambiguous Ledger result file")
+    commands, legacy = _ledger_commands(result, execution, preparing, plan)
+    _ledger_logs(result["stages"], execution, declared, members, legacy)
+    if preparing:
+        return  # Preparation has separate inventory and original plan checks.
+    if (not isinstance(facts, dict) or not isinstance(bindings, dict)
+            or facts.get("inputs_stable") is not True
+            or not isinstance(bindings.get("source_commit"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", bindings["source_commit"])
+            or any(not isinstance(bindings.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", bindings[k])
+                   for k in ("source_digest", "wheel_digest", "runtime_digest",
+                             "installed_payload_digest", "environment_fingerprint"))
+            or any(facts.get(k) != bindings[k] for k in ("source_digest", "source_commit", "environment_fingerprint"))
+            or not isinstance(facts.get("prepared_digest"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", facts["prepared_digest"])):
+        raise LedgerPlanError("inconsistent Ledger input observation")
+    if plan is not None:
+        prepared = plan["prepared"]
+        if (facts["prepared_digest"] != manifest_digest(prepared["files"])
+                or any(bindings[k] != prepared[k] for k in
+                       ("source_commit", "source_digest", "wheel_digest", "runtime_digest", "installed_payload_digest"))):
+            raise LedgerPlanError("Ledger inputs differ from the admitted preparation")
+    if commands[0] in SUITES:
+        if (result.get("coverage") != "LOGIC_ONLY" or any(type(result.get(k)) is not int
+                or result[k] != SUITES[commands[0]] for k in ("tests_expected", "tests_observed"))):
+            raise LedgerPlanError("inconsistent Ledger resource coverage")
+
+
+def installed_payload_digest(files):
+    # Preserve the original helper's JSON separators, distinct from manifest_digest.
+    payload = {name: digest for name, digest in files.items()
+               if name.startswith("runtime-venv/") and "/site-packages/" in name}
+    if not payload:
+        raise LedgerPlanError("missing installed payload")
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def validate_prepared_inventory(prepared, bindings):
+    """Compare the fixed program's file roles and digests without opening any recorded path."""
+    if not isinstance(prepared, dict) or not isinstance(bindings, dict):
+        raise LedgerPlanError("missing prepared file inventory")
+    root = _path(prepared.get("root"))
+    files = prepared.get("files")
+    if (not isinstance(files, dict) or not files or len(files) > MAX_MANIFEST_FILES
+            or any(not isinstance(name, str) or "\0" in name or "\\" in name
+                   or any(part in ("", ".", "..") for part in name.split("/"))
+                   or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                   for name, digest in files.items())):
+        raise LedgerPlanError("invalid prepared file inventory")
+    wheel = Path(_path(prepared.get("wheel")))
+    wheel_name = "wheels/" + wheel.name
+    if (prepared.get("source_root") != _join(root, "source")
+            or prepared.get("build_python") != _join(root, BUILD_PYTHON) or BUILD_PYTHON not in files
+            or prepared.get("runtime_python") != _join(root, RUNTIME_PYTHON) or RUNTIME_PYTHON not in files
+            or wheel.parent != Path(root) / "wheels" or wheel.suffix != ".whl"
+            or wheel_name not in files or files[wheel_name] != bindings.get("wheel_digest")
+            or files[RUNTIME_PYTHON] != bindings.get("runtime_digest")
+            or installed_payload_digest(files) != bindings.get("installed_payload_digest")):
+        raise LedgerPlanError("prepared paths or digests differ from inventory")
+
+
+def validate_prepared_observation(prepared, bindings, facts):
+    """Check the original helper's observation against the preparation, never the current host."""
+    if (not isinstance(bindings, dict) or not isinstance(facts, dict) or facts.get("inputs_stable") is not True
+            or any(key not in bindings or facts.get(key) != bindings[key]
+                   for key in ("source_commit", "source_digest", "environment_fingerprint"))):
+        raise LedgerPlanError("prepared input observation differs from bindings")
+    validate_prepared_inventory(prepared, bindings)
+
+
 def verify_manifest(root, manifest, *, git_blobs=False, exact=True, links=None):
     """Run only in a quota-constrained helper. Reject links and extra inputs."""
     root = Path(root)
     if root.is_symlink() or not root.is_dir() or root.resolve() != root:
         raise LedgerPlanError("input root must be canonical and unlinked")
-    if not isinstance(manifest, dict) or not manifest or len(manifest) > 20000:
+    if not isinstance(manifest, dict) or not manifest or len(manifest) > MAX_MANIFEST_FILES:
         raise LedgerPlanError("complete admitted input inventory required")
     links = links or {}
     found_links = {}
@@ -259,7 +434,9 @@ def verify_manifest(root, manifest, *, git_blobs=False, exact=True, links=None):
                         raise LedgerPlanError("unadmitted input file")
                     continue
                 raw = _regular_bytes(name, dir_fd=descriptor)
-                digest = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() if git_blobs else hashlib.sha256(raw).hexdigest()
+                hasher = git_blob_hasher(len(raw)) if git_blobs else hashlib.sha256()
+                hasher.update(raw)
+                digest = hasher.hexdigest()
                 if digest != manifest[relative]: raise LedgerPlanError("input byte binding mismatch")
                 found[relative] = digest
     original_error = None
@@ -298,7 +475,7 @@ def verify_manifest(root, manifest, *, git_blobs=False, exact=True, links=None):
             else:
                 raise LedgerPlanError("input inventory descriptor cleanup was incomplete") from cleanup_error
     if found != manifest or found_links != links: raise LedgerPlanError("missing input file or link")
-    return hashlib.sha256(json.dumps(found, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return manifest_digest(found)
 
 
 def check_temp_binding(expected):
@@ -376,6 +553,11 @@ def verify_inputs(plan):
             raise LedgerPlanError("prepared binding is not sealed")
         if not prepared.get("readonly_enforced"):
             raise LedgerPlanError("prepared immutable binding missing")
+        bindings = prepared.get("bindings", prepared)
+        validate_prepared_inventory(prepared, bindings)
+        if any(prepared.get(key) != bindings.get(key) for key in
+               ("runtime_digest", "installed_payload_digest", "source_digest", "wheel_digest")):
+            raise LedgerPlanError("prepared inputs differ from sealed bindings")
         for directory, dirs, files in os.walk(prepared["root"], followlinks=False):
             if Path(directory).stat().st_mode & 0o222:
                 raise LedgerPlanError("prepared directory is writable")
@@ -386,6 +568,8 @@ def verify_inputs(plan):
         if any(blobs.get(k) != v for k, v in SCRIPT_BLOBS.items()):
             raise LedgerPlanError("prepared trusted scripts mismatch")
         result["source_digest"] = verify_manifest(prepared["source_root"], blobs, git_blobs=True)
+        if result["source_digest"] != prepared.get("source_digest"):
+            raise LedgerPlanError("prepared source digest mismatch")
         if hashlib.sha256(_regular_bytes(prepared["wheel"])).hexdigest() != prepared.get("wheel_digest"):
             raise LedgerPlanError("prepared wheel mismatch")
     if plan.get("storage"):

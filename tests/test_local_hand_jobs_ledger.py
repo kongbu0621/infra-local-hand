@@ -77,6 +77,37 @@ class LedgerPlanTests(unittest.TestCase):
             else:
                 self.assertEqual(stage["env"]["A2_RESOURCE_TESTS"], "1")
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux immutable preparation")
+    def test_followup_rechecks_sealed_digests_and_interpreter_roles(self):
+        plan = self.plan("ledger.test.source")
+        prepared = plan["prepared"]
+        root = Path(prepared["root"])
+        site = "runtime-venv/lib/python3.12/site-packages/ledger.py"
+        contents = {"source/module.py": b"pass\n", "wheels/ledger.whl": b"wheel", site: b"installed",
+                    "runtime-venv/bin/python": b"identical", "build-venv/bin/python": b"identical"}
+        for name, body in contents.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            path.chmod(0o400)
+        for directory, _, _ in os.walk(root, topdown=False):
+            Path(directory).chmod(0o500)
+            self.addCleanup(Path(directory).chmod, 0o700)
+        files = {name: hashlib.sha256(body).hexdigest() for name, body in contents.items()}
+        blobs = {"module.py": hashlib.sha1(b"blob 5\0pass\n").hexdigest()}
+        prepared.update(sealed=True, readonly_enforced=True, files=files, source_blobs=blobs,
+                        source_digest=hashlib.sha256(json.dumps(blobs, separators=(",", ":")).encode()).hexdigest(),
+                        installed_payload_digest=hashlib.sha256(json.dumps({site: files[site]}).encode()).hexdigest(),
+                        runtime_digest=files["runtime-venv/bin/python"], wheel_digest=files["wheels/ledger.whl"])
+        with patch.object(jobs, "SCRIPT_BLOBS", blobs):
+            self.assertIs(jobs.verify_inputs(plan)["inputs_stable"], True)
+            for key, value in (("source_digest", "0" * 64), ("runtime_digest", "0" * 64),
+                               ("installed_payload_digest", "0" * 64), ("wheel_digest", "0" * 64),
+                               ("runtime_python", prepared["build_python"]), ("build_python", prepared["runtime_python"])):
+                with self.subTest(key=key), self.assertRaises(jobs.LedgerPlanError):
+                    jobs.verify_inputs(dict(plan, prepared=dict(prepared, **{key: value})))
+            self.assertIs(jobs.verify_inputs(plan)["inputs_stable"], True)
+
     def test_preparation_uses_exact_offline_build_versions_and_original_venvs(self):
         plan = self.plan("ledger.prepare")
         stages = {x["name"]: x for x in plan["stages"]}

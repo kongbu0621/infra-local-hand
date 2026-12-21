@@ -1667,7 +1667,7 @@ def _interpreter_temp_check(python, plan, directory, *, log_limit=None, remainin
         "    if cleanup_error is not None:\n"
         "        if original_error is not None: original_error.add_note('temporary probe cleanup was incomplete')\n"
         "        else: raise cleanup_error\n")
-    stage = {"name": "temp-" + hashlib.sha256(python.encode()).hexdigest()[:12],
+    stage = {"name": ledger_jobs.interpreter_check_name(python),
              "argv": [python, "-I", "-c", code], "cwd": plan["roots"]["work"], "env": plan["environment"]}
     if log_limit is None: log_limit = plan["budgets"]["log_bytes"]
     arguments = (stage, directory, min(16384, log_limit), min(10, remaining))
@@ -1926,8 +1926,6 @@ def _helper(plan):
                 if plan["kind"] == "ledger.prepare" and output["outcome"] == "SUCCEEDED":
                     output["prepared"] = _inventory_prepared(plan)
                     prepared = output["prepared"]
-                    payload = {name: digest for name, digest in prepared["files"].items()
-                               if name.startswith("runtime-venv/") and "/site-packages/" in name}
                     # Deliver the exact wheel and fixed source alongside their
                     # build/install logs; original venvs stay bound in place.
                     import zipfile
@@ -1942,7 +1940,7 @@ def _helper(plan):
                     finally: os.close(source_fd)
                     prepared["bindings"] = {"source_commit": ledger_jobs.SOURCE_COMMIT,
                         "source_digest": output["facts"]["source_digest"], "wheel_digest": prepared["wheel_digest"],
-                        "installed_payload_digest": hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+                        "installed_payload_digest": ledger_jobs.installed_payload_digest(prepared["files"]),
                         "runtime_digest": hashlib.sha256(ledger_jobs._regular_bytes(prepared["runtime_python"])).hexdigest(),
                         "environment_fingerprint": output["facts"]["environment_fingerprint"]}
                 output["effects_checked"] = plan["kind"] != "ledger.nas.roundtrip" and output["outcome"] == "SUCCEEDED"

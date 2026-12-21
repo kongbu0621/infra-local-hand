@@ -17,7 +17,7 @@
 
 ## 每组存储的一对多说明
 
-一张表对应一个存储中心，一行对应图中的一条连线。每行同时说明记录内容和访问方式，避免把“通过接口引用”理解成“直接改别人数据库”。Wiki、语义组件与新增检索/业务接入仍待实现；已有接口不等于本工作区已经安装和接通全部流程。
+一张表对应一个存储中心，一行对应图中的一条连线。每行同时说明记录内容和访问方式，避免把“通过接口引用”理解成“直接改别人数据库”。Wiki 和语义组件已有基础合同，新增检索与业务适配仍须分项验收。已有接口不等于本工作区已经安装和接通全部流程。
 
 [D1 宿主协调 SQLite](#d1) · [D2 Ledger 内容 SQLite](#d2) · [D3 经验 Git 与文件](#d3) · [D4 K 知识状态库](#d4) · [D5 P 生产状态库](#d5) · [D6 Local Hand 执行存储](#d6) · [D7 派生检索索引](#d7)
 
@@ -33,27 +33,27 @@
 | --- | --- | --- | --- |
 | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **管理：业务、任务、修订与采用** | 管理材料登记、稿件修订、权限、任务、策略、审阅发布及采用记录；通过内容版本引用关联 D2。 | 宿主提供数据库连接与事务组装；业务管理权不等于可任意修改 Runtime 或其他组件的表。 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **管理：调用身份、状态、预算与恢复** | 管理原调用身份、状态、用量、预算占用/结算和恢复记录。 | 已有同库事务合同；业务与调用状态按合同协调。准确输入输出经宿主内容端口保存 D2。 |
-| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **计划管理：定义、关系、血缘记录** | 计划管理版本化定义、概念关系、证据关联与血缘记录，引用 D2 的准确材料。 | 组件待实现；通过明确存储接口落到宿主库，首次写入同时交付格式、迁移和恢复合同。 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **计划管理：定义、关系、血缘记录** | 计划管理版本化定义、概念关系、证据关联与血缘记录，引用 D2 的准确材料。 | 关系持久化仍待实现。通过明确存储接口落到宿主库，首次写入同时交付格式、迁移和恢复合同。 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **计划交回：候选依据由宿主保存** | 返回候选、引用映射、目标基础修订与生成依据，由工作台记录任务和修订关联。 | 不直接写 D1，也不拥有另一套稿件状态。需要上下文时经宿主获取获准输入。 |
 
 <a id="d2"></a>
 
 ### D2：Ledger 内容 SQLite
 
-Ledger 管理稳定内容身份、不可变版本、来源引用和操作回执。其他组件使用 Ledger 接口、宿主内容端口或准确版本引用。图中一个 D2 不表示所有应用和机器都访问同一个数据库文件。
+Ledger 管理稳定内容身份、不可变版本、来源引用和成功写入记录。图中“读写回执”的读取部分指当次返回的内容，读回版本或 Blob 不会新增幂等记录。其他组件使用 Ledger 接口、宿主内容端口或准确版本引用。图中一个 D2 不表示所有应用和机器都访问同一个数据库文件。
 
 对应图中 **8 条连线**：
 
 | 相关仓库（类型） | 与这组存储的关系 | 管理、保存或使用什么 | 访问方式与边界 |
 | --- | --- | --- | --- |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **管理：内容身份、版本、字节与回执** | 在内容库保存元数据、准确字节、来源引用与读写回执，提供 create/append/read 等内容操作。 | 当前公共 SQLite 实现用 payloads BLOB 保存内容。保存成功确认内容事实，不决定稿件发布或知识生效。 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **管理：内容身份、版本、字节与回执** | 创建成果、追加版本时保存元数据、准确字节、来源引用与成功写入记录。按版本查记录，按 Blob 引用读取并校验内容。 | 当前公共 SQLite 实现用 payloads BLOB 保存内容。保存成功确认内容事实，不决定稿件发布或知识生效。 |
 | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **接口读写：材料、模型内容与稿件** | 保存或读回原材料、实际模型输入输出、研究稿正文；D1 的业务记录引用对应 D2 版本。 | 已有内容接口；新 Wiki 候选接入仍待实现。正文变化创建新版本，不静默改写历史版本。 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **端口读写：准确请求与返回内容** | 经宿主内容端口固定和核对实际请求及响应，使恢复仍使用原内容版本。 | 不直接操作 Ledger 内部表；调用状态与预算仍属于 D1，不在 D2 再建竞争调用账本。 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **计划交回：草稿、摘要与更新提案** | 从宿主获得获准材料，返回草稿、摘要和更新提案；宿主负责把准确结果保存到 D2。 | 没有独立正文库，不直接连 D2；候选的保存、采用和发布由宿主分别处理。 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **计划引用：关系证据及来源版本** | 语义关系绑定具体材料版本、片段或稿件修订；需要内容核对时由宿主提供读取能力。 | 关系及血缘记录归 D1；引用 D2 不等于复制可编辑正文，也不授予直接写库权限。 |
 | [domain-operational-knowledge-core](https://github.com/kongbu0621/domain-operational-knowledge-core)<br/>Public | **接口读写：知识材料与准确版本** | 保存或读回正式知识所引用的材料和内容，K 的审查、有效性及采用记录引用准确版本。 | 使用 K 配置绑定的 Ledger 实例；生命周期状态属于 D4，不由 Ledger 判定。 |
 | [control-production-plane](https://github.com/kongbu0621/control-production-plane)<br/>Public | **接口读写：成果归档与版本读回** | 通过已有适配归档成果，并按指定版本读回；生产运行与验收记录引用这些内容。 | 使用 P 配置绑定的 Ledger；验收事实属于 D5，归档成功不等于成果验收通过。 |
-| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand)<br/>Public | **可选接口：封存结果与证据归档** | 按配置将已封存的结果和证据归档，并保留准确内容引用供调用方核对。 | Ledger 归档可选；机器任务状态和工作文件仍归 D6，不因归档而合并为一个库。 |
+| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand)<br/>Public | **可选接口：封存结果与证据归档** | 调用方用 `local-hand-archive` 保存执行成功且证据已封存的原任务。沿用原 `producer` 和 `operation_id` 接续归档，按成果和版本 ID 读回。 | Ledger 归档可选；机器任务状态和工作文件仍归 D6，不因归档而合并为一个库。 |
 
 <a id="d3"></a>
 
@@ -99,7 +99,9 @@ P 管理生产目标及执行协调过程。知识资格来自 K，机器执行�
 
 ### D6：Local Hand 执行存储
 
-Local Hand 管理机器任务状态及执行产物。数据库记录和工作/证据文件需要一起理解；P 或业务宿主通过执行与查询接口获取结果。
+Local Hand 管理机器任务状态及执行产物。P 或业务宿主通过执行与查询接口获取结果。调用方在提交前保留原节点、主体、完整请求与摘要，断线后先查原任务。
+
+**原任务已取消，为什么还能下载封存证据？** 同一 `operation_id` 下可能还有独立核对轮次。按任务分页的清单可包含这些轮次的产物。每轮有自己的 `reconcile_id` 和结果，不能从清单非空推断业务成功。按[原任务状态与封存引用](USAGE.md#作业入口与运行模式)核对后，再决定是否归档到 D2。
 
 对应图中 **3 条连线**：
 

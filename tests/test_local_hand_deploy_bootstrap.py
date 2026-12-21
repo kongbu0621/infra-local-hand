@@ -185,7 +185,9 @@ class BootstrapTests(unittest.TestCase):
         from types import SimpleNamespace
         from admin.local_hand_deploy import preparations, retained_reader
         empty = {'schema': 'local-hand-retained-readback/v1', 'tasks': [], 'bytes_verified': 0}
-        prior = {'schema': empty['schema'], 'tasks': [{'operation_id': 'original-history', 'artifacts': []}], 'bytes_verified': 0}
+        history = {'operation_id': '69913e5d-ee8a-46b5-8738-3b79474c9df0', 'principal_id': 'owner',
+                   'request_digest': 'a'*64, 'status_digest': 'b'*64, 'catalog_digest': None, 'artifacts': []}
+        prior = dict(empty, tasks=[history])
         profile = {'owner_uid': self.uid, 'probes': {'mcp': {'kind': 'mcp'}}}
         observer = bootstrap.OfflineObserver(profile)
         observer.environment = SimpleNamespace(preparation_inventory=lambda _: {'tasks': []},

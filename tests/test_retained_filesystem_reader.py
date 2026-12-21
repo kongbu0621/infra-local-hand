@@ -17,7 +17,7 @@ from unittest.mock import patch, Mock
 from admin.local_hand_system_manager import retained_reader as reader
 from local_hand_jobs import evidence as evidence_module
 from local_hand_jobs.broker import Broker
-from local_hand_jobs.contract import JobError, Principal, TOOL_SCOPES
+from local_hand_jobs.contract import JobError, Principal, TOOL_SCOPES, canonical_bytes, validate_submit
 from local_hand_jobs.evidence import EvidenceStore, EvidenceError
 from local_hand_jobs.policy import Policy
 from local_hand_jobs.state import StateStore
@@ -341,8 +341,12 @@ class RetainedFilesystemTests(unittest.TestCase):
         (authority_root / 'authority.json').chmod(0o600)
         state = StateStore(broker_root / 'jobs.sqlite', config['authority_id'], 'retained-ledger', initialize=True)
         with state.transaction() as tx:
-            request = dict(kind='host.inspect', profile_ref='fixture', inputs={}, expected=Policy(config).expected('fixture'))
-            state.insert(tx, 'job', OP, OP, 'owner', 'original-digest', request, {}, 10)
+            request = dict(schema_version='lh-job-v1', operation_id=OP, kind='host.inspect',
+                           profile_ref='fixture', inputs={}, expected=Policy(config).expected('fixture'),
+                           expires_at=1800000000)
+            self.original_digest = hashlib.sha256(canonical_bytes(request)).hexdigest()
+            request = validate_submit(dict(request, request_digest=self.original_digest))
+            state.insert(tx, 'job', OP, OP, 'owner', self.original_digest, request, {}, 10)
         state.close()
         return config, path, binding
 
@@ -361,9 +365,9 @@ class RetainedFilesystemTests(unittest.TestCase):
                     broker.start()
                     self.assertIsNone(broker._thread)
                     self.assertTrue(broker.read_only)
-                    self.assertEqual('original-digest', broker.state.get('job', OP)['digest'])
+                    self.assertEqual(self.original_digest, broker.state.get('job', OP)['digest'])
                     observed = broker.call('lh_job_status', {'operation_id': OP}, owner)
-                    self.assertEqual('original-digest', observed['request_digest'])
+                    self.assertEqual(self.original_digest, observed['request_digest'])
                     self.assertEqual(OP, observed['operation_id'])
                     with self.assertRaises(JobError) as denied:
                         broker.call('lh_job_status', {'operation_id': OP}, Principal('other', owner.scopes))
