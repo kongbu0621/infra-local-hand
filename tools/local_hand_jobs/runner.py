@@ -1667,7 +1667,7 @@ def _interpreter_temp_check(python, plan, directory, *, log_limit=None, remainin
         "    if cleanup_error is not None:\n"
         "        if original_error is not None: original_error.add_note('temporary probe cleanup was incomplete')\n"
         "        else: raise cleanup_error\n")
-    stage = {"name": "temp-" + hashlib.sha256(python.encode()).hexdigest()[:12],
+    stage = {"name": ledger_jobs.interpreter_check_name(python),
              "argv": [python, "-I", "-c", code], "cwd": plan["roots"]["work"], "env": plan["environment"]}
     if log_limit is None: log_limit = plan["budgets"]["log_bytes"]
     arguments = (stage, directory, min(16384, log_limit), min(10, remaining))

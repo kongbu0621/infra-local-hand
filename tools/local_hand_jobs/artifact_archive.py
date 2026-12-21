@@ -399,6 +399,7 @@ def _verify_business_result(archive, manifest, status, events, stopped, data):
 def _verify_published_status(archive, status, manifest, data, business):
     from .evidence import validate_prepared_payload
     from .evidence_client import validate_prepared_source
+    from .ledger_jobs import validate_ledger_success
     from .registry import prepared_output
 
     # Only compare observations present in the retained export. Reconciliation
@@ -427,6 +428,10 @@ def _verify_published_status(archive, status, manifest, data, business):
             _fail("Prepared output differs from its sealed source or payload", "INVALID_INPUT")
     if "outputs" in status and _json(status["outputs"]) != _json(expected):
         _fail("Status outputs differ from the sealed job", "INVALID_INPUT")
+    try:
+        validate_ledger_success(status["operation_id"], business, members=manifest["members"])
+    except (KeyError, ValueError, TypeError):
+        _fail("Ledger stages differ from the sealed result", "INVALID_INPUT")
 
 
 def _verify_workspace_validation(checks, members, prefix):

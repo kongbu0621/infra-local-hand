@@ -43,6 +43,22 @@ def source_digest(files):
     return consumer._sha(json.dumps(source_blobs(files), sort_keys=True, separators=(",", ":")).encode())
 
 
+def stage_capture(execution, preparation, *, interpreters=("/python", "/build", "/runtime")):
+    probes = ["temp-" + consumer._sha(path.encode())[:12] for path in interpreters]
+    names = ([probes[0], "create-build-venv", "create-runtime-venv", probes[1], "install-build-cache",
+              "build-wheel", probes[2], "install-wheel", "inspect-runtime"] if preparation
+             else [probes[0], "source-unittest", "source-compile"])
+    prefix = "business-" + consumer._sha(execution.encode())[:16] + "/"
+    checks, logs = [], {}
+    for name in names:
+        logs[prefix + name + ".stdout"] = b"ok\n"
+        logs[prefix + name + ".stderr"] = b""
+        checks.append(dict(name=name, outcome="SUCCEEDED", exit_code=0, truncated=False, drain_incomplete=False,
+                           bytes_seen=dict(stdout=3, stderr=0), bytes_retained=dict(stdout=3, stderr=0),
+                           bytes_discarded=dict(stdout=0, stderr=0)))
+    return checks, logs
+
+
 class BundleFixture:
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -593,7 +609,11 @@ class PublishedStatusTests(unittest.TestCase):
                              installed_payload_digest=consumer._sha(json.dumps(site).encode()),
                              source_digest=manifest_digest(plan["source"]["blobs"]))
                 facts = dict(bound, inputs_stable=True, cache_digest=manifest_digest(plan["build_cache"]["files"]))
-                result.update(execution_id=execution, facts=facts, bindings=bound)
+                checks, logs = stage_capture(execution, True, interpreters=(
+                    plan["python"], prepared["build_python"], prepared["runtime_python"]))
+                result.update(execution_id=execution, facts=facts, bindings=bound, phase="business",
+                              effects_checked=True, helper_started=True, stages=checks)
+                result["evidence_snapshot"]["members"].extend(logs)
                 result["evidence_snapshot"]["members"].append(result_name(execution))
                 if case != "missing pair":
                     result["evidence_snapshot"]["members"].extend(["prepared-source.zip", "prepared-wheel.whl"])
@@ -648,6 +668,67 @@ class PublishedStatusTests(unittest.TestCase):
                     self.assertEqual(caught.exception.code, "CONFLICT")
                     self.assertIn("wheel digest", str(caught.exception))
                     self.assertEqual(fixture.registered, {})
+
+    def test_source_stage_conflict_retains_evidence_without_confirming_success(self):
+        from local_hand_jobs.ledger_jobs import manifest_digest
+        from local_hand_jobs.result_reader import result_name
+
+        def program(handle, plan):
+            result = original(handle, plan)
+            execution = handle["execution_id"]
+            prepared = plan["execution"]["prepared"]
+            checks, logs = stage_capture(execution, False, interpreters=[prepared["build_python"]])
+            facts = {k: result["bindings"][k] for k in ("source_commit", "source_digest", "environment_fingerprint")}
+            facts.update(inputs_stable=True, prepared_digest=manifest_digest(prepared["files"]))
+            if case == "compile":
+                checks[-1].update(exit_code=1, outcome="FAILED")
+            elif case == "inventory":
+                facts["prepared_digest"] = "a" * 64
+            result.update(phase="business", execution_id=execution, stages=checks, facts=facts,
+                          helper_started=True, effects_checked=True)
+            snapshot = result["evidence_snapshot"]
+            snapshot["members"].extend([*logs, result_name(execution)])
+            logs[result_name(execution)] = consumer._json(result)
+            for name, body in logs.items():
+                path = Path(snapshot["root"]) / name
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                path.write_bytes(body)
+                path.chmod(0o600)
+            return result
+
+        for case in ("valid", "compile", "inventory"):
+            with self.subTest(case=case):
+                self.jobs = jobs = self.new_jobs()
+                prepared = self.prepare("prepare")
+                ref = jobs.client.prepared_reference(prepared)
+                original = jobs.manager._program
+                with mock.patch.object(jobs.manager, "_program", program):
+                    jobs.client.preflight()
+                    request = jobs.client.reserve_job(case, kind="ledger.test.source", profile_ref="fixture",
+                        inputs={"prepared_ref": ref})["request"]
+                    operation = request["operation_id"]
+                    jobs.client.submit(case)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        jobs.broker.tick()
+                        status = jobs.broker.status(operation, jobs.owner)
+                        if status["phase"] == "EXITED":
+                            break
+                        time.sleep(0.005)
+                self.assertFalse(jobs.manager.errors)
+                self.assertEqual(status["evidence"], "SEALED")
+                if case == "valid":
+                    self.assertEqual(self.source(status)["outcome"], "SUCCEEDED")
+                else:
+                    self.assertEqual(status["outcome"], "UNKNOWN")
+                    self.assertEqual(status["lifecycle"], "RECONCILE_REQUIRED")
+                    self.assertEqual(len(status["seal_refs"]), 1)
+                    self.rejected(status)
+                    starts = list(jobs.manager.started)
+                    jobs.broker.recover()
+                    jobs.broker.tick()
+                    self.assertEqual(jobs.manager.started, starts)
+                    self.assertEqual(jobs.broker.status(operation, jobs.owner)["outcome"], "UNKNOWN")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux local evidence consumer")
@@ -726,37 +807,30 @@ class PreparedSourceTests(BundleFixture, unittest.TestCase):
         return prepared, dict(facts, inputs_stable=True)
 
     def test_prepared_source_must_match_the_helper_inventory_and_input_observation(self):
-        fixture = self.source_fixture(source_zip(self.admitted.items()))
-        snapshot = fixture.snapshot
-        original, facts = self.helper_inventory(snapshot)
-        for case, inventory, observation in (
-            ("valid", original, facts),
-            ("blobs", dict(original, source_blobs={}), facts),
-            ("files", dict(original, files={}), facts),
-            ("input", original, dict(facts, source_digest="e" * 64)),
-            ("commit", original, dict(facts, source_commit="e" * 40)),
-        ):
+        self.helper_result("valid").sealed()
+        for case in ("blobs", "files", "input", "commit"):
             with self.subTest(case=case):
-                result = dict(execution_id=snapshot.quiescence.execution_id, prepared=inventory, facts=observation)
-                event = dict(snapshot.broker_events[0],
-                    data_json=json.dumps(dict(outcome="SUCCEEDED", runner_result=result)))
-                fixture.snapshot = replace(snapshot, broker_events=(event,))
-                if case == "valid":
-                    fixture.sealed()
-                else:
-                    before = dict(fixture.registered)
-                    with self.assertRaises(EvidenceError) as caught:
-                        fixture.store.seal(OP)
-                    self.assertEqual(caught.exception.code, "CONFLICT")
-                    self.assertEqual(fixture.registered, before)
+                fixture = self.helper_result(case)
+                with self.assertRaises(EvidenceError) as caught:
+                    fixture.store.seal(OP)
+                self.assertEqual(caught.exception.code, "CONFLICT")
+                self.assertEqual(fixture.registered, {})
 
-    def helper_result(self, case):
+    def helper_result(self, case, *, followup=False, change=None):
         from local_hand_jobs.result_reader import result_name
         fixture = self.source_fixture(source_zip(self.admitted.items()))
         snapshot = fixture.snapshot
         prepared, facts = self.helper_inventory(snapshot)
         files = prepared["files"]
-        if case == "environment":
+        if case == "blobs":
+            prepared["source_blobs"] = {}
+        elif case == "files":
+            del files["source/README.md"]
+        elif case == "input":
+            facts["source_digest"] = "e" * 64
+        elif case == "commit":
+            facts["source_commit"] = "e" * 40
+        elif case == "environment":
             facts["environment_fingerprint"] = "e" * 64
         elif case == "unstable":
             facts["inputs_stable"] = 1
@@ -782,15 +856,32 @@ class PreparedSourceTests(BundleFixture, unittest.TestCase):
             self.assertEqual(case, "valid")
         execution = f"job-{OP}-business"
         name = result_name(execution)
-        members = (*snapshot.members, name)
+        checks, logs = stage_capture(execution, not followup)
         result = dict(execution_id=execution, phase="business", outcome="SUCCEEDED", effects_checked=True,
-                      business_started=True, prepared=prepared, facts=facts, bindings=prepared["bindings"],
-                      evidence_snapshot=dict(members=list(members)))
+                      helper_started=True, business_started=True, prepared=prepared, facts=facts,
+                      bindings=prepared["bindings"], stages=checks)
+        if followup:
+            for filename in ("prepared-source.zip", "prepared-wheel.whl"):
+                (fixture.source / filename).unlink()
+            snapshot = replace(snapshot, members=("stdout.log",), bindings=prepared["bindings"])
+            del result["prepared"]
+            facts["prepared_digest"] = "a" * 64
+        if change:
+            change(result, logs)
+        for filename, content in logs.items():
+            target = fixture.source / filename
+            target.parent.mkdir(exist_ok=True, mode=0o700)
+            target.write_bytes(content)
+            target.chmod(0o600)
+        members = (*snapshot.members, name, *logs)
+        result["evidence_snapshot"] = dict(members=list(members))
         (fixture.source / name).write_bytes(consumer._json(result))
         (fixture.source / name).chmod(0o600)
         proof = dict(state="EXITED", execution_id=execution, helper_result_verified=True,
                      future_start_blocked=True, tree_exited=True, collectors_stopped=True,
                      writers_stopped=True, effects_checked=True, exit_code=0, result=result)
+        if "phase" not in result:
+            del proof["helper_result_verified"]  # Early helper predates verified late results.
         data = dict(phase="AWAITING_SEAL", outcome="SUCCEEDED", business_started=True,
                     runner_result=result, exit_proof=proof)
         intent = dict(phase="BUSINESS", handles=dict(business=dict(execution_id=execution)))
@@ -835,6 +926,59 @@ class PreparedSourceTests(BundleFixture, unittest.TestCase):
             files, status, seal = self.sealed_job(fixture)
             source = consumer._source(files, "test:prepared", consumer._sha(status))
             self.assertEqual(source["seal_sha256"], seal["seal_sha256"])
+
+    def test_ledger_stages_and_capture_must_confirm_success(self):
+        from local_hand_jobs import ledger_jobs
+        changes = {
+            "failed": lambda r, logs: r["stages"][-1].update(outcome="FAILED"),
+            "nonzero": lambda r, logs: r["stages"][-1].update(exit_code=1),
+            "boolean": lambda r, logs: r["stages"][-1].update(exit_code=False),
+            "missing": lambda r, logs: r["stages"].pop(),
+            "order": lambda r, logs: r["stages"].append(r["stages"].pop(-2)),
+            "duplicate": lambda r, logs: r["stages"].append(r["stages"][-1]),
+            "probe": lambda r, logs: r["stages"][0].update(exit_code=9),
+            "truncated": lambda r, logs: r["stages"][-1].update(truncated=True),
+            "drain": lambda r, logs: r["stages"][-1].update(drain_incomplete=True),
+            "discarded": lambda r, logs: r["stages"][-1]["bytes_discarded"].update(stderr=1),
+            "counter": lambda r, logs: r["stages"][-1]["bytes_seen"].update(stderr=False),
+            "helper": lambda r, logs: r.update(helper_started=False),
+            "log": lambda r, logs: logs.update({next(iter(logs)): b"shorter or longer"}),
+            "missing log": lambda r, logs: logs.popitem(),
+            "extra log": lambda r, logs: logs.update({next(iter(logs)).split("/")[0] + "/extra.stderr": b""}),
+        }
+        for followup in (False, True):
+            if followup:
+                changes.update(source=lambda r, logs: r["facts"].update(source_digest="b" * 64),
+                               commit=lambda r, logs: r["facts"].update(source_commit="c" * 40),
+                               stable=lambda r, logs: r["facts"].update(inputs_stable=1),
+                               inventory=lambda r, logs: r["facts"].pop("prepared_digest"))
+            for case, change in changes.items():
+                fixture = self.helper_result("valid", followup=followup, change=change)
+                with self.subTest(followup=followup, case=case, path="publish"):
+                    with self.assertRaises(EvidenceError) as error:
+                        fixture.store.seal(OP)
+                    self.assertEqual(error.exception.code, "CONFLICT")
+                    self.assertFalse(fixture.registered)
+                with self.subTest(followup=followup, case=case, path="read"):
+                    with mock.patch.object(ledger_jobs, "validate_ledger_success", create=True):
+                        files, raw, seal = self.sealed_job(fixture)
+                    verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
+                        operation_id=OP, seal_id=seal["seal_id"], seal_sha256=seal["seal_sha256"])
+                    with self.assertRaises(consumer.ArchiveError) as error:
+                        consumer._source(files, "test:stages", consumer._sha(raw))
+                    self.assertEqual(error.exception.code, "INVALID_INPUT")
+                    self.assertIn("Ledger stages", str(error.exception))
+
+    def test_fixed_ledger_success_and_early_transcripts_without_probe_entries(self):
+        def early(result, logs):
+            del result["phase"]
+            result["stages"] = [s for s in result["stages"] if not s["name"].startswith("temp-")]
+        for followup in (False, True):
+            for change in (None, early):
+                with self.subTest(followup=followup, early=bool(change)):
+                    fixture = self.helper_result("valid", followup=followup, change=change)
+                    files, raw, _ = self.sealed_job(fixture)
+                    self.assertEqual(consumer._source(files, "test:stages", consumer._sha(raw))["outcome"], "SUCCEEDED")
 
 
 @unittest.skipUnless(sys.platform == "linux" and HAS_LEDGER, "Install verified optional Ledger wheel for integration")

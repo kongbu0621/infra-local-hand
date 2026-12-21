@@ -27,6 +27,24 @@ def thaw(value):
     return value
 
 
+def _matches_ledger_execution(row, result):
+    from .ledger_jobs import KINDS, validate_ledger_success
+
+    if row["namespace"] != "job":
+        return True
+    kind = row["request"]["kind"]
+    if kind not in KINDS or kind == "host.inspect":
+        return True
+    try:
+        plan = row["plan"]["execution"]
+        if not isinstance(result, dict) or plan["kind"] != kind:
+            return False
+        validate_ledger_success(row["id"], result, plan=plan)
+    except (KeyError, ValueError, TypeError, IndexError):
+        return False
+    return True
+
+
 def _matches_preparation(row, prepared, bound):
     """Recheck a full helper result against its own stored plan, including after restart."""
     from .ledger_jobs import manifest_digest, validate_prepared_observation
@@ -183,8 +201,14 @@ class Broker:
             return
         record, plan = row["record"], row["plan"]
         prepared = record.get("prepared_facts")
+        outcome = record["outcome"]
+        if (outcome == "SUCCEEDED" and record["evidence"] == "SEALED"
+                and not _matches_ledger_execution(row, record.get("runner_result"))):
+            # An inconsistent historical PASS must not satisfy a prerequisite
+            # or let an older PASS become the latest observation.
+            outcome = "UNKNOWN"
         # Keep conflicting historical results queryable without granting a new use.
-        if (prepared and record["evidence"] == "SEALED" and record["outcome"] == "SUCCEEDED"
+        if (prepared and record["evidence"] == "SEALED" and outcome == "SUCCEEDED"
                 and _matches_preparation(row, prepared, record.get("runner_result", {}).get("bindings"))):
             self.registry.register_prepared(prepared["prepared_ref"], prepared)
             try:
@@ -220,7 +244,7 @@ class Broker:
         self.registry.register_evidence({
             "evidence_id": f"{row['id']}-{record['event_seq']}", "operation_id": row["id"], "kind": row["request"]["kind"],
             "profile_ref": row["request"]["profile_ref"], "owner": row["principal"],
-            "observed_at": int(observed_at), "event_seq": observation_seq, "outcome": record["outcome"],
+            "observed_at": int(observed_at), "event_seq": observation_seq, "outcome": outcome,
             "evidence_state": record["evidence"], "prepared_ref": row["request"]["inputs"].get("prepared_ref", "prepared-" + row["id"]),
             "suite": row["request"]["inputs"].get("suite"), "expected": row["request"]["expected"],
             "bindings": bindings, "coverage": record.get("runner_result", {}).get("coverage", "PASS"),
@@ -1305,6 +1329,11 @@ class Broker:
                 elif effects_checked:
                     expected_exit = 0 if outcome == "SUCCEEDED" else 1
                     publication_uncertain = proof.get("exit_code") != expected_exit
+            if outcome == "SUCCEEDED" and not _matches_ledger_execution(row, result):
+                # Preserve contradictory observations as evidence, without
+                # publishing success or releasing the business resource barrier.
+                outcome, effects_checked, publication_uncertain = "UNKNOWN", False, False
+                proof = dict(proof, effects_checked=False)
             snapshot = result.get("evidence_snapshot")
             will_seal = self.evidence is not None and isinstance(snapshot, dict) and not record["cancel_requested"]
             self.state.update(tx, namespace, identity, "EXECUTION_EXIT", {
@@ -1539,6 +1568,8 @@ class Broker:
         changes = {"evidence": "SEALED", "seals": seals, "outputs": {},
                    "gaps": [gap for gap in row["record"].get("gaps", []) if gap != REPORT_DURABILITY_GAP]}
         result = row["record"].get("runner_result", {})
+        if outcome == "SUCCEEDED" and not _matches_ledger_execution(row, result):
+            raise JobError("CONFLICT", "Ledger helper differs from the admitted execution")
         if row["namespace"] == "job" and row["request"]["kind"] == "ledger.prepare" and outcome == "SUCCEEDED":
             from .registry import Registry, prepared_output
 

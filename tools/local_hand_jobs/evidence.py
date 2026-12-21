@@ -77,18 +77,24 @@ def validate_prepared_payload(bindings, members, execution_id=None):
         raise EvidenceError("CONFLICT", "Prepared payload is missing or differs from the wheel digest")
 
 
-def _check_prepared_source(fd, snapshot, maximum):
-    """Verify and copy from the same descriptor, covered by the caller's final fstat."""
-    from .evidence_client import _StableArchiveReader, validate_prepared_source
+def _ledger_exit(snapshot):
     from .state import decode_object
 
+    if (snapshot.reconcile_id is not None or not isinstance(snapshot.bindings, dict)
+            or not {"source_digest", "prepared_ref"}.intersection(snapshot.bindings)):
+        return {}
     try:
-        exit_data = decode_object(snapshot.broker_events[-1]["data_json"])
+        return decode_object(snapshot.broker_events[-1]["data_json"])
     except (KeyError, ValueError, TypeError, RecursionError):
-        raise EvidenceError("CONFLICT", "invalid preparation exit record") from None
+        raise EvidenceError("CONFLICT", "invalid Ledger exit record") from None
+
+
+def _check_prepared_source(fd, snapshot, maximum, result):
+    """Verify and copy from the same descriptor, covered by the caller's final fstat."""
+    from .evidence_client import _StableArchiveReader, validate_prepared_source
+
     with os.fdopen(fd, "rb", closefd=False) as stream:
-        validate_prepared_source(_StableArchiveReader(stream, maximum), snapshot.bindings,
-                                 exit_data.get("runner_result"))
+        validate_prepared_source(_StableArchiveReader(stream, maximum), snapshot.bindings, result)
     os.lseek(fd, 0, os.SEEK_SET)
 
 
@@ -613,7 +619,11 @@ class EvidenceStore:
             raise EvidenceError("CONFLICT", "evidence store root detached from publication lock")
 
     def _seal_locked(self, operation_id: str, *, register: bool, store_fd: int) -> dict:
+        from .ledger_jobs import validate_ledger_success
+
         snapshot = self._snapshot(operation_id)
+        exit_data = _ledger_exit(snapshot)
+        result = exit_data.get("runner_result")
         virtual_members = {
             BROKER_EVENTS_NAME: _json({"schema_version": "lh-evidence-events-v1",
                 "operation_id": operation_id, "reconcile_id": snapshot.reconcile_id,
@@ -669,7 +679,7 @@ class EvidenceStore:
                                     if _same(original) != inventory[name]:
                                         raise EvidenceError("CONFLICT", "frozen evidence member changed")
                                     if name == "prepared-source.zip" and "prepared_ref" in snapshot.bindings:
-                                        _check_prepared_source(source, snapshot, self.max_source_bytes)
+                                        _check_prepared_source(source, snapshot, self.max_source_bytes, result)
                                     with archive.open(info, "w", force_zip64=True) as output:
                                         while block := os.read(source, DEFAULT_CHUNK):
                                             copied += len(block)
@@ -686,6 +696,11 @@ class EvidenceStore:
                                 archive.writestr(info, data)
                                 entries.append({"name": name, "size": len(data), "sha256": _hash(data)})
                             validate_prepared_payload(snapshot.bindings, entries, snapshot.quiescence.execution_id)
+                            if exit_data.get("outcome") == "SUCCEEDED":
+                                try:
+                                    validate_ledger_success(operation_id, result, members=entries)
+                                except (KeyError, ValueError, TypeError):
+                                    raise EvidenceError("CONFLICT", "Ledger stages differ from the sealed result") from None
                             manifest = {"schema_version": "lh-evidence-manifest-v1",
                                         "operation_id": operation_id, "seal_id": seal_id,
                                         "event_seq": snapshot.event_seq, "complete": True,

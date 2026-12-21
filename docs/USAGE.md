@@ -108,6 +108,16 @@ The status exit proof, when present, describes the later seal publication.
 Its exit code must be zero if reported. The archive checks the recorded
 start flags and compares any side-effect observations with the business exit.
 
+For fixed Ledger helpers the broker checks the ordered stages and interpreter
+checks against the original plan. Conflicting stage results leave the
+business outcome unknown. The evidence can still be sealed for inspection.
+Publication and archive reads check successful stages against their captured
+stdout and stderr files, including byte counts, truncation and pipe drainage.
+The v1 archive records stage names and file sizes. It cannot independently
+reconstruct the private plan or detect a same-length log replacement before
+sealing. Early helpers omitted interpreter checks from their stage list.
+Compact manager exports retain their existing checks.
+
 For `ledger.prepare`, the broker checks catalog eligibility before committing
 the seal and exposing a prepared reference. Conflicting preparation facts
 leave the original business observation intact with `DURABILITY_UNKNOWN`

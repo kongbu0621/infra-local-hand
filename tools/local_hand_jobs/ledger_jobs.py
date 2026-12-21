@@ -222,6 +222,128 @@ def manifest_digest(files):
     return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def interpreter_check_name(python):
+    return "temp-" + hashlib.sha256(python.encode()).hexdigest()[:12]
+
+
+# The v1 export records stages, not the private command line or job kind.
+_PREPARE_STAGES = ("create-build-venv", "create-runtime-venv", "install-build-cache",
+                   "build-wheel", "install-wheel", "inspect-runtime")
+_FOLLOWUP_STAGES = (("source-unittest", "source-compile"), ("a1-installed", "a2-installed-local"),
+                    ("nas-roundtrip",), *((suite,) for suite in SUITES))
+
+
+def _successful_capture(stage):
+    if (stage.get("outcome") != "SUCCEEDED" or type(stage.get("exit_code")) is not int
+            or stage["exit_code"] != 0 or stage.get("truncated") is not False
+            or stage.get("drain_incomplete") is not False):
+        raise LedgerPlanError("unsuccessful Ledger stage")
+    for key in ("bytes_seen", "bytes_retained", "bytes_discarded"):
+        sizes = stage.get(key)
+        if (not isinstance(sizes, dict) or set(sizes) != {"stdout", "stderr"}
+                or any(type(size) is not int or size < 0 for size in sizes.values())):
+            raise LedgerPlanError("invalid Ledger capture counters")
+    if stage["bytes_seen"] != stage["bytes_retained"] or any(stage["bytes_discarded"].values()):
+        raise LedgerPlanError("incomplete Ledger capture")
+
+
+def _ledger_commands(result, execution, preparing, plan):
+    stages = result.get("stages")
+    if (result.get("execution_id") != execution or result.get("phase", "business") != "business"
+            or result.get("outcome") != "SUCCEEDED" or result.get("effects_checked") is not True
+            or result.get("business_started") is not True or result.get("helper_started") is not True
+            or not isinstance(stages, list) or not stages or len(stages) > 9
+            or any(not isinstance(s, dict) or not isinstance(s.get("name"), str) for s in stages)):
+        raise LedgerPlanError("invalid Ledger helper result")
+    names = tuple(s["name"] for s in stages)
+    probes = tuple(i for i, name in enumerate(names) if re.fullmatch(r"temp-[0-9a-f]{12}", name))
+    commands = tuple(name for i, name in enumerate(names) if i not in probes)
+    # Early helpers omitted both the phase field and all probe observations.
+    legacy = "phase" not in result and not probes
+    programs = (_PREPARE_STAGES,) if preparing else _FOLLOWUP_STAGES
+    positions = (0, 3, 6) if preparing else (0,)
+    if len(set(names)) != len(names) or commands not in programs or (not legacy and probes != positions):
+        raise LedgerPlanError("incomplete or out-of-order Ledger stages")
+    if plan is not None:
+        expected, checked = [], set()
+        for command in plan["stages"]:
+            python = command["argv"][0]
+            if not legacy and python not in checked:
+                expected.append(interpreter_check_name(python))
+                checked.add(python)
+            expected.append(command["name"])
+        if names != tuple(expected) or preparing != (plan["kind"] == "ledger.prepare"):
+            raise LedgerPlanError("Ledger stages differ from the admitted program")
+    return commands, legacy
+
+
+def _ledger_logs(stages, execution, declared, members, legacy):
+    prefix = "business-" + hashlib.sha256(execution.encode()).hexdigest()[:16] + "/"
+    logs = {}
+    for stage in stages:
+        _successful_capture(stage)
+        for stream, size in stage["bytes_retained"].items():
+            logs[prefix + stage["name"] + "." + stream] = size
+    recorded = {name for name in declared if name.startswith(prefix) and name.endswith((".stdout", ".stderr"))}
+    if legacy:
+        recorded = {name for name in recorded if not name.startswith(prefix + "temp-")}
+    if recorded != logs.keys():
+        raise LedgerPlanError("Ledger logs differ from the stage list")
+    if members is not None:
+        actual = {item["name"]: item["size"] for item in members}
+        if any(actual.get(name) != size for name, size in logs.items()):
+            raise LedgerPlanError("Ledger stage log differs from capture")
+
+
+def validate_ledger_success(operation, result, *, plan=None, members=None):
+    """Cross-check a fixed helper's success against the stored plan or exported logs."""
+    from .result_reader import result_name
+
+    if not isinstance(result, dict):
+        return
+    bindings, facts = result.get("bindings", {}), result.get("facts", {})
+    preparing = "prepared" in result
+    if plan is None and not (preparing or isinstance(facts, dict) and "prepared_digest" in facts
+                             or isinstance(bindings, dict) and "source_digest" in bindings and "wheel_digest" in bindings):
+        return
+    execution = f"job-{operation}-business"
+    helper = result_name(execution)
+    snapshot = result.get("evidence_snapshot")
+    declared = snapshot.get("members", []) if isinstance(snapshot, dict) else []
+    if not isinstance(declared, list) or any(not isinstance(name, str) for name in declared):
+        raise LedgerPlanError("invalid Ledger file list")
+    # Compact managers have no fixed helper observation or stage transcript.
+    if helper not in declared and not any(key in result for key in ("execution_id", "facts", "stages")):
+        return
+    if helper not in declared or len(set(declared)) != len(declared):
+        raise LedgerPlanError("missing or ambiguous Ledger result file")
+    commands, legacy = _ledger_commands(result, execution, preparing, plan)
+    _ledger_logs(result["stages"], execution, declared, members, legacy)
+    if preparing:
+        return  # Preparation has separate inventory and original plan checks.
+    if (not isinstance(facts, dict) or not isinstance(bindings, dict)
+            or facts.get("inputs_stable") is not True
+            or not isinstance(bindings.get("source_commit"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", bindings["source_commit"])
+            or any(not isinstance(bindings.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", bindings[k])
+                   for k in ("source_digest", "wheel_digest", "runtime_digest",
+                             "installed_payload_digest", "environment_fingerprint"))
+            or any(facts.get(k) != bindings[k] for k in ("source_digest", "source_commit", "environment_fingerprint"))
+            or not isinstance(facts.get("prepared_digest"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", facts["prepared_digest"])):
+        raise LedgerPlanError("inconsistent Ledger input observation")
+    if plan is not None:
+        prepared = plan["prepared"]
+        if (facts["prepared_digest"] != manifest_digest(prepared["files"])
+                or any(bindings[k] != prepared[k] for k in
+                       ("source_commit", "source_digest", "wheel_digest", "runtime_digest", "installed_payload_digest"))):
+            raise LedgerPlanError("Ledger inputs differ from the admitted preparation")
+    if commands[0] in SUITES:
+        if (result.get("coverage") != "LOGIC_ONLY" or any(type(result.get(k)) is not int
+                or result[k] != SUITES[commands[0]] for k in ("tests_expected", "tests_observed"))):
+            raise LedgerPlanError("inconsistent Ledger resource coverage")
+
+
 def installed_payload_digest(files):
     # Preserve the original helper's JSON separators, distinct from manifest_digest.
     payload = {name: digest for name, digest in files.items()
