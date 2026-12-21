@@ -20,6 +20,7 @@ SCRIPT_BLOBS = {
     "tests/installed_snapshot_walkthrough.py": "347e07b6c32042ddf10bebb0ddfab45c703c0c14",
 }
 BUILD_REQUIREMENTS = ("setuptools==84.0.0", "wheel==0.48.0", "packaging==26.3")
+MAX_MANIFEST_FILES = 20000
 SUITES = {"a1_resources": 8, "a1_response_boundaries": 1,
           "a2_snapshot_resources": 7, "a2_semantic_resources": 4}
 KINDS = ("host.inspect", "ledger.prepare", "ledger.test.source", "ledger.test.resources",
@@ -211,12 +212,20 @@ def bounded_regular_bytes(path, maximum):
         _close_input(descriptor, original_error)
 
 
+def git_blob_hasher(size):
+    return hashlib.sha1(b"blob " + str(size).encode() + b"\0")
+
+
+def manifest_digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def verify_manifest(root, manifest, *, git_blobs=False, exact=True, links=None):
     """Run only in a quota-constrained helper. Reject links and extra inputs."""
     root = Path(root)
     if root.is_symlink() or not root.is_dir() or root.resolve() != root:
         raise LedgerPlanError("input root must be canonical and unlinked")
-    if not isinstance(manifest, dict) or not manifest or len(manifest) > 20000:
+    if not isinstance(manifest, dict) or not manifest or len(manifest) > MAX_MANIFEST_FILES:
         raise LedgerPlanError("complete admitted input inventory required")
     links = links or {}
     found_links = {}
@@ -259,7 +268,9 @@ def verify_manifest(root, manifest, *, git_blobs=False, exact=True, links=None):
                         raise LedgerPlanError("unadmitted input file")
                     continue
                 raw = _regular_bytes(name, dir_fd=descriptor)
-                digest = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() if git_blobs else hashlib.sha256(raw).hexdigest()
+                hasher = git_blob_hasher(len(raw)) if git_blobs else hashlib.sha256()
+                hasher.update(raw)
+                digest = hasher.hexdigest()
                 if digest != manifest[relative]: raise LedgerPlanError("input byte binding mismatch")
                 found[relative] = digest
     original_error = None
@@ -298,7 +309,7 @@ def verify_manifest(root, manifest, *, git_blobs=False, exact=True, links=None):
             else:
                 raise LedgerPlanError("input inventory descriptor cleanup was incomplete") from cleanup_error
     if found != manifest or found_links != links: raise LedgerPlanError("missing input file or link")
-    return hashlib.sha256(json.dumps(found, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return manifest_digest(found)
 
 
 def check_temp_binding(expected):

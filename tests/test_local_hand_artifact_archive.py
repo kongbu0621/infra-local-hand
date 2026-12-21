@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest import mock
 
 from local_hand_jobs import artifact_archive as consumer
@@ -23,6 +24,23 @@ if sys.platform == "linux":
     from local_hand_jobs.evidence import EvidenceError
     from local_hand_jobs.evidence_client import verify_local_bundle
     from test_local_hand_jobs_evidence import EvidenceFixture, OP
+
+
+def source_zip(entries):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, body in entries:
+            archive.writestr(name, body)
+    return stream.getvalue()
+
+
+def source_blobs(files):
+    return {name: hashlib.sha1(b"blob " + str(len(value)).encode() + b"\0" + value).hexdigest()
+             for name, value in files.items()}
+
+
+def source_digest(files):
+    return consumer._sha(json.dumps(source_blobs(files), sort_keys=True, separators=(",", ":")).encode())
 
 
 class BundleFixture:
@@ -537,6 +555,7 @@ class PublishedStatusTests(unittest.TestCase):
 
     def test_prepared_wheel_bytes_are_checked_before_publication(self):
         from local_hand_jobs.result_reader import result_name
+        sources = {"source.py": b"pass\n"}
         for case in ("valid", "changed", "no-source", "no-wheel", "no-payload"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
                 fixture = EvidenceFixture(Path(root))
@@ -545,21 +564,117 @@ class PublishedStatusTests(unittest.TestCase):
                 if case not in ("no-wheel", "no-payload"):
                     payload["prepared-wheel.whl"] = b"other" if case == "changed" else b"wheel"
                 if case not in ("no-source", "no-payload"):
-                    payload["prepared-source.zip"] = b"source fixture"
+                    payload["prepared-source.zip"] = source_zip(sources.items())
                 for name, raw in payload.items():
                     members.append(name)
                     (fixture.source / name).write_bytes(raw)
                     (fixture.source / name).chmod(0o600)
                 fixture.snapshot = replace(fixture.snapshot, members=tuple(members),
                     bindings=dict(prepared_ref="prepared-" + OP, source_operation_id=OP,
-                                  wheel_digest=consumer._sha(b"wheel")))
+                                  wheel_digest=consumer._sha(b"wheel"), source_digest=source_digest(sources)))
                 if case == "valid":
                     fixture.sealed()
                 else:
                     with self.assertRaises(EvidenceError) as caught:
                         fixture.sealed()
                     self.assertEqual(caught.exception.code, "CONFLICT")
+                    self.assertIn("wheel digest", str(caught.exception))
                     self.assertEqual(fixture.registered, {})
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux local evidence consumer")
+class PreparedSourceTests(BundleFixture, unittest.TestCase):
+    admitted = {"README.md": b"original\n", "src/示例.py": b"x = 1\n", "empty": b""}
+
+    def source_fixture(self, raw):
+        fixture = EvidenceFixture(Path(tempfile.mkdtemp(dir=self.root)))
+        wheel = b"test wheel"
+        bindings = dict(prepared_ref="prepared-" + OP, source_operation_id=OP, source_commit="a" * 40,
+            wheel_digest=consumer._sha(wheel), installed_payload_digest="a" * 64,
+            runtime_digest="b" * 64, environment_fingerprint="c" * 64,
+            source_digest=source_digest(self.admitted))
+        members = {"prepared-wheel.whl": wheel, "prepared-source.zip": raw}
+        for name, body in members.items():
+            path = fixture.source / name
+            path.write_bytes(body)
+            path.chmod(0o600)
+        fixture.snapshot = replace(fixture.snapshot, bindings=bindings, members=(*fixture.snapshot.members, *members))
+        return fixture
+
+    def invalid_sources(self):
+        entries = list(self.admitted.items())
+        yield "same length", source_zip([("README.md", b"modified\n"), *entries[1:]])
+        yield "missing", source_zip(entries[1:])
+        yield "renamed", source_zip([("OTHER.md", entries[0][1]), *entries[1:]])
+        yield "extra", source_zip([*entries, ("extra", b"")])
+        with self.assertWarns(UserWarning):
+            repeated = source_zip([*entries, entries[0]])
+        yield "duplicate", repeated
+        yield "empty archive", source_zip([])
+        yield "broken archive", b"incomplete"
+        yield "CRC", source_zip(entries).replace(b"original\n", b"modified\n")
+        link = zipfile.ZipInfo("README.md")
+        link.external_attr = 0o120777 << 16
+        yield "link", source_zip([(link, entries[0][1]), *entries[1:]])
+
+    def test_source_inventory_precedes_publication(self):
+        for case, raw in self.invalid_sources():
+            with self.subTest(case=case):
+                fixture = self.source_fixture(raw)
+                with self.assertRaises(EvidenceError) as caught:
+                    fixture.store.seal(OP)
+                self.assertEqual(caught.exception.code, "CONFLICT")
+                self.assertEqual(fixture.registered, {})
+                self.assertEqual((fixture.source / "prepared-source.zip").read_bytes(), raw)
+
+    def test_read_checks_legacy_payload_after_validating_outer_digests(self):
+        from local_hand_jobs import evidence_client
+        for case, raw in self.invalid_sources():
+            with self.subTest(case=case):
+                fixture = self.source_fixture(raw)
+                # Model the previous publisher. All seal, ZIP and member digests
+                # are real. Restore the normal reader before any verification.
+                with mock.patch.object(evidence_client, "validate_prepared_source", create=True):
+                    files, status, seal = self.sealed_job(fixture)
+                verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
+                    operation_id=OP, seal_id=seal["seal_id"], seal_sha256=seal["seal_sha256"])
+                with self.assertRaises(consumer.ArchiveError) as caught:
+                    consumer._source(files, "test:prepared", consumer._sha(status))
+                self.assertEqual(caught.exception.code, "INVALID_INPUT")
+
+    def test_prepared_source_must_match_the_helper_inventory_and_input_observation(self):
+        fixture = self.source_fixture(source_zip(self.admitted.items()))
+        snapshot = fixture.snapshot
+        original = dict(source_blobs=source_blobs(self.admitted),
+                        files={"source/" + name: consumer._sha(body) for name, body in self.admitted.items()})
+        facts = {key: snapshot.bindings[key] for key in ("source_digest", "source_commit")}
+        for case, inventory, observation in (
+            ("valid", original, facts),
+            ("blobs", dict(original, source_blobs={}), facts),
+            ("files", dict(original, files={}), facts),
+            ("input", original, dict(facts, source_digest="e" * 64)),
+            ("commit", original, dict(facts, source_commit="e" * 40)),
+        ):
+            with self.subTest(case=case):
+                result = dict(execution_id=snapshot.quiescence.execution_id, prepared=inventory, facts=observation)
+                event = dict(snapshot.broker_events[0],
+                    data_json=json.dumps(dict(outcome="SUCCEEDED", runner_result=result)))
+                fixture.snapshot = replace(snapshot, broker_events=(event,))
+                if case == "valid":
+                    fixture.sealed()
+                else:
+                    before = dict(fixture.registered)
+                    with self.assertRaises(EvidenceError) as caught:
+                        fixture.store.seal(OP)
+                    self.assertEqual(caught.exception.code, "CONFLICT")
+                    self.assertEqual(fixture.registered, before)
+
+    def test_source_identity_uses_paths_and_bytes_in_any_order(self):
+        for entries in (self.admitted.items(), reversed(self.admitted.items())):
+            fixture = self.source_fixture(source_zip(entries))
+            files, status, seal = self.sealed_job(fixture)
+            source = consumer._source(files, "test:prepared", consumer._sha(status))
+            self.assertEqual(source["seal_sha256"], seal["seal_sha256"])
 
 
 @unittest.skipUnless(sys.platform == "linux" and HAS_LEDGER, "Install verified optional Ledger wheel for integration")

@@ -396,8 +396,9 @@ def _verify_business_result(archive, manifest, status, events, stopped, data):
     return result
 
 
-def _verify_published_status(status, manifest, data, business):
+def _verify_published_status(archive, status, manifest, data, business):
     from .evidence import validate_prepared_payload
+    from .evidence_client import validate_prepared_source
     from .registry import prepared_output
 
     # Only compare observations present in the retained export. Reconciliation
@@ -415,7 +416,14 @@ def _verify_published_status(status, manifest, data, business):
         try:
             expected = prepared_output(status["operation_id"], manifest, facts)
             validate_prepared_payload(bindings, manifest["members"], (business or {}).get("execution_id"))
-        except JobError:
+            if "prepared-source.zip" in archive.namelist():
+                info = archive.getinfo("prepared-source.zip")
+                with io.BytesIO(archive.read(info)) as raw:
+                    raw.size = info.file_size
+                    validate_prepared_source(raw, bindings, business)
+        except JobError as error:
+            if error.code == "LIMIT_EXCEEDED":
+                _fail("Prepared source exceeds its inventory budget", "LIMIT_EXCEEDED")
             _fail("Prepared output differs from its sealed source or payload", "INVALID_INPUT")
     if "outputs" in status and _json(status["outputs"]) != _json(expected):
         _fail("Status outputs differ from the sealed job", "INVALID_INPUT")
@@ -550,7 +558,7 @@ def _verify_job_exit(archive, manifest, status):
         _fail("Sealed evidence does not confirm a successful original execution", "INVALID_INPUT")
     try:
         business = _verify_business_result(archive, manifest, status, events, proof, exit_data)
-        _verify_published_status(status, manifest, exit_data, business)
+        _verify_published_status(archive, status, manifest, exit_data, business)
         return _workspace_source(archive, manifest, business)
     except (KeyError, TypeError, ValueError, RecursionError):
         _fail("Invalid original business execution evidence", "INVALID_INPUT")

@@ -92,16 +92,21 @@ class _StableArchiveReader:
 
 
 def _validate_directory(raw: _StableArchiveReader, expected_count: int, maximum_count: int) -> None:
+    if not _integer(expected_count, 2**53 - 1):
+        raise EvidenceError("CONFLICT", "archive member count is not an integer")
+    if expected_count > maximum_count:
+        raise EvidenceError("LIMIT_EXCEEDED", "archive member count exceeds budget")
+    if _directory_count(raw, maximum_count) != expected_count:
+        raise EvidenceError("CONFLICT", "archive directory member count mismatch")
+
+
+def _directory_count(raw, maximum_count: int) -> int:
     """Bound actual central entries before the standard ZIP parser allocates them.
 
     This is an allocation preflight. ZipFile and the manifest/member validators
     still check the archive. Fixed headers are read incrementally; optional member
     metadata is skipped rather than accumulated. ZIP64 local headers are unchanged.
     """
-    if not _integer(expected_count, 2**53 - 1):
-        raise EvidenceError("CONFLICT", "archive member count is not an integer")
-    if expected_count > maximum_count:
-        raise EvidenceError("LIMIT_EXCEEDED", "archive member count exceeds budget")
     raw.seek(max(0, raw.size - 65535 - 22))
     tail_start = raw.tell()
     tail = raw.read(65535 + 22)
@@ -161,8 +166,58 @@ def _validate_directory(raw: _StableArchiveReader, expected_count: int, maximum_
             raise EvidenceError("CONFLICT", "archive directory member exceeds its bytes")
         raw.seek(extra, os.SEEK_CUR)
         remaining -= extra
-    if found != total or found != expected_count:
+    if found != total:
         raise EvidenceError("CONFLICT", "archive directory member count mismatch")
+    return found
+
+
+def validate_prepared_source(raw, bindings, result):
+    """Reconstruct the admitted Git inventory without extracting or running any file."""
+    from .ledger_jobs import MAX_MANIFEST_FILES, git_blob_hasher, manifest_digest
+
+    try:
+        count = _directory_count(raw, MAX_MANIFEST_FILES)
+        blobs, files = {}, {}
+        with zipfile.ZipFile(raw) as source:
+            # The fixed helper writes ZIP_STORED. Bound all declared bytes before
+            # opening the first member, including on historical reads.
+            infos = source.infolist()
+            if not count or len(infos) != count or sum(info.file_size for info in infos) > raw.size:
+                raise EvidenceError("CONFLICT", "invalid prepared source inventory")
+            for info in infos:
+                name = info.filename
+                if (not name or name != info.orig_filename or name in blobs or "\\" in name
+                        or any(part in ("", ".", "..") for part in name.split("/"))
+                        or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
+                        or info.flag_bits & 1 or info.compress_type != zipfile.ZIP_STORED
+                        or info.file_size != info.compress_size):
+                    raise EvidenceError("CONFLICT", "invalid prepared source member")
+                git, digest = git_blob_hasher(info.file_size), hashlib.sha256()
+                size = 0
+                with source.open(info) as member:
+                    while block := member.read(DEFAULT_CHUNK):
+                        size += len(block)
+                        git.update(block)
+                        digest.update(block)
+                if size != info.file_size:
+                    raise EvidenceError("CONFLICT", "incomplete prepared source member")
+                blobs[name] = git.hexdigest()
+                files["source/" + name] = digest.hexdigest()
+        if manifest_digest(blobs) != bindings.get("source_digest"):
+            raise EvidenceError("CONFLICT", "prepared source differs from its admitted digest")
+        if isinstance(result, dict) and "execution_id" in result:
+            prepared = result["prepared"]
+            if not isinstance(prepared["files"], dict):
+                raise EvidenceError("CONFLICT", "invalid prepared file inventory")
+            recorded = {k: v for k, v in prepared["files"].items() if k.startswith("source/")}
+            if (prepared["source_blobs"] != blobs or recorded != files
+                    or result["facts"]["source_digest"] != bindings["source_digest"]
+                    or result["facts"]["source_commit"] != bindings["source_commit"]):
+                raise EvidenceError("CONFLICT", "prepared source differs from its execution")
+    except EvidenceError:
+        raise
+    except (ValueError, TypeError, KeyError, zipfile.BadZipFile, RuntimeError):
+        raise EvidenceError("CONFLICT", "invalid prepared source archive") from None
 
 
 def _validate_compression(raw: _StableArchiveReader, info: zipfile.ZipInfo) -> None:

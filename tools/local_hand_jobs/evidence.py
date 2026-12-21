@@ -77,6 +77,21 @@ def validate_prepared_payload(bindings, members, execution_id=None):
         raise EvidenceError("CONFLICT", "Prepared payload is missing or differs from the wheel digest")
 
 
+def _check_prepared_source(fd, snapshot, maximum):
+    """Verify and copy from the same descriptor, covered by the caller's final fstat."""
+    from .evidence_client import _StableArchiveReader, validate_prepared_source
+    from .state import decode_object
+
+    try:
+        exit_data = decode_object(snapshot.broker_events[-1]["data_json"])
+    except (KeyError, ValueError, TypeError, RecursionError):
+        raise EvidenceError("CONFLICT", "invalid preparation exit record") from None
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        validate_prepared_source(_StableArchiveReader(stream, maximum), snapshot.bindings,
+                                 exit_data.get("runner_result"))
+    os.lseek(fd, 0, os.SEEK_SET)
+
+
 def validate_frozen_events(events, operation_id, reconcile_id, event_seq):
     """Check the ordered prefix shared by the publisher and completed-job reader."""
     if not events:
@@ -653,6 +668,8 @@ class EvidenceStore:
                                     original = os.fstat(source)
                                     if _same(original) != inventory[name]:
                                         raise EvidenceError("CONFLICT", "frozen evidence member changed")
+                                    if name == "prepared-source.zip" and "prepared_ref" in snapshot.bindings:
+                                        _check_prepared_source(source, snapshot, self.max_source_bytes)
                                     with archive.open(info, "w", force_zip64=True) as output:
                                         while block := os.read(source, DEFAULT_CHUNK):
                                             copied += len(block)

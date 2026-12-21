@@ -113,8 +113,13 @@ the seal and exposing a prepared reference. Conflicting preparation facts
 leave the original business observation intact with `DURABILITY_UNKNOWN`
 and no usable reference. Check the original task and retain its evidence.
 The archive checks any reported output against the operation, seal, source
-commit and five recorded digests. It checks the delivered wheel's SHA-256
-and the presence of its source ZIP without running or installing either.
+commit and five recorded digests. Publication and archive reads check the
+wheel's SHA-256 and rebuild the source digest from the paths and Git blob
+IDs inside `prepared-source.zip`. The fixed helper uses uncompressed ZIP
+entries. Readers check up to 20,000 files without extracting or executing
+them. A full helper result also binds each source file's SHA-256. Reordering
+the same files preserves the source identity. Missing, extra, duplicate or
+changed files invalidate it. Keep any conflicting historical archive intact.
 Reading a historical preparation does not grant permission to use it.
 
 For a full workspace edit, the original edit, final report, source commit
