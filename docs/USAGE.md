@@ -131,6 +131,11 @@ conflicting historical result remains queryable but grants no usable
 reference. Keep its evidence intact. Follow-up tasks verify the local
 files and the sealed digests again before running the fixed program.
 
+After the evidence helper exits, restarting the broker preserves the reason
+for unresolved registration. If the evidence is sealed and the business
+effects remain unknown, check those effects independently. The original
+task and its seal stay unchanged.
+
 For a full workspace edit, the original edit, final report, source commit
 and runner result must agree. The fixed validation must have succeeded once
 with complete stdout and stderr captures. The consumer checks the recorded

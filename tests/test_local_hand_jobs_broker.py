@@ -1275,6 +1275,22 @@ class BrokerTests(unittest.TestCase):
                 self.assertEqual(state.events("job", op)[:len(history)], history)
                 self.assertEqual(len(runner.starts), 3)
                 self.assertEqual(sealed["gaps"], [] if effects else ["Side effects require independent reconciliation"])
+                replacement = SupervisorFixture()
+                restored = Broker(state, self.policy, RegistryFixture(), replacement, SimpleNamespace(root=root))
+                cleanup.callback(restored.close)
+                restored.recover()
+                after = restored.status(op, self.owner)
+                for key in ("outcome", "lifecycle", "evidence", "seal_refs", "exit_proof", "gaps"):
+                    self.assertEqual(after[key], sealed[key], key)
+                restored.recover()
+                self.assertEqual(restored.status(op, self.owner), after)
+                if not effects:
+                    with state.transaction() as tx:
+                        state.update(tx, "job", op, "RECOVERY_BARRIER", dict(recovered=True,
+                            gaps=["Business result retained; evidence publication requires recovery"]))
+                    restored.recover()
+                    self.assertEqual(restored.status(op, self.owner)["gaps"], sealed["gaps"])
+                self.assertFalse(replacement.starts)
 
     def test_verified_business_result_survives_helper_failure_and_late_cancel(self):
         for outcome, helper_exit, cancel in (("SUCCEEDED", 1, False), ("FAILED", 0, False),

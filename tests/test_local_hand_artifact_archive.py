@@ -552,6 +552,21 @@ class PublishedStatusTests(unittest.TestCase):
                     jobs.broker.tick()
                     self.assertEqual(jobs.state.events("job", operation), events)
                     self.assertEqual(jobs.manager.started, starts)
+                    if case == "commit":
+                        # A prior release already replaced the reason on restart.
+                        with jobs.state.transaction() as tx:
+                            jobs.state.update(tx, "job", operation, "RECOVERY_BARRIER", dict(recovered=True,
+                                gaps=["Business result retained; evidence publication requires recovery"]))
+                    jobs.broker.recover()
+                    restored = jobs.broker.status(operation, jobs.owner)
+                    self.assertEqual(restored["gaps"], status["gaps"])
+                    self.assertEqual(restored["exit_proof"], status["exit_proof"])
+                    self.assertEqual(restored["evidence"], "DURABILITY_UNKNOWN")
+                    self.assertFalse(restored["outputs"])
+                    jobs.broker.recover()
+                    self.assertEqual(jobs.broker.status(operation, jobs.owner), restored)
+                    self.assertEqual(jobs.state.events("job", operation)[:len(events)], events)
+                    self.assertEqual(jobs.manager.started, starts)
 
     def test_prepared_registration_and_catalog_require_the_original_plan(self):
         from local_hand_jobs.contract import JobError

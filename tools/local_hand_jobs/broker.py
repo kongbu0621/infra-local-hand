@@ -16,7 +16,7 @@ import uuid
 from .contract import DISABLED_JOB_KINDS, JobError, Principal, validate_submit, validate_tool_args
 from . import bootstrap_roots, budget, diagnostics, manager_binding as bindings
 from .resources import ResourceManager
-from .state import LedgerBusy, encoded
+from .state import LedgerBusy, decode_object, encoded
 
 
 def thaw(value):
@@ -92,6 +92,33 @@ def phase_plan(row, phase, grant, *, allocation=None, observation=None, parent=N
 
 REPORT_DURABILITY_GAP = "Verified business result retained; helper exit leaves report durability unresolved"
 BUSINESS_EFFECTS_GAP = "Side effects require independent reconciliation"
+PUBLICATION_RECOVERY_GAP = "Business result retained; evidence publication requires recovery"
+
+
+def _exited_evidence_gaps(tx, row):
+    """Preserve the observed reason, even if an earlier restart obscured it."""
+    record = row["record"]
+    gaps = record.get("gaps", [])
+    if gaps == [PUBLICATION_RECOVERY_GAP]:
+        if record["evidence"] == "SEALED" and record["business_outcome"] == "UNKNOWN":
+            return [BUSINESS_EFFECTS_GAP]
+        if record["evidence"] == "DURABILITY_UNKNOWN":
+            event = tx.execute("SELECT data_json FROM events WHERE namespace=? AND id=? "
+                               "AND kind='EVIDENCE_UNCERTAIN' ORDER BY seq DESC LIMIT 1",
+                               (row["namespace"], row["id"])).fetchone()
+            if event is not None:
+                try:
+                    previous = decode_object(event["data_json"])
+                except (TypeError, ValueError, RecursionError):
+                    return gaps
+                reasons = previous.get("gaps")
+                if (previous.get("phase") == "EXITED" and previous.get("outcome") == record["business_outcome"]
+                        and previous.get("evidence") == record["evidence"]
+                        and isinstance(previous.get("exit_proof"), dict)
+                        and encoded(previous["exit_proof"]) == encoded(record.get("exit_proof"))
+                        and isinstance(reasons, list) and reasons and all(isinstance(g, str) for g in reasons)):
+                    return reasons
+    return gaps or [PUBLICATION_RECOVERY_GAP]
 
 
 SCOPES = {
@@ -544,8 +571,13 @@ class Broker:
                         # The original execution was already observed and
                         # frozen before sealing. Recovery uncertainty belongs
                         # to the evidence helper, not that durable result.
-                        changes.update(outcome=record["business_outcome"],
-                                       gaps=["Business result retained; evidence publication requires recovery"])
+                        changes.update(outcome=record["business_outcome"], gaps=[PUBLICATION_RECOVERY_GAP])
+                        if record["phase"] == "EXITED":
+                            changes["gaps"] = _exited_evidence_gaps(tx, row)
+                            # There is no live phase to reattach. Retain the first
+                            # recovery barrier without spending an event on every restart.
+                            if all(record.get(k) == v for k, v in changes.items()):
+                                continue
                     if record["phase"] == "EVIDENCE":
                         changes["evidence"] = "DURABILITY_UNKNOWN"
                     if record["phase"] in ("PREFLIGHT", "BUSINESS", "RECONCILE", "EVIDENCE"):
