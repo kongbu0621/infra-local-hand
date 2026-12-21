@@ -553,6 +553,59 @@ class PublishedStatusTests(unittest.TestCase):
                     self.assertEqual(jobs.state.events("job", operation), events)
                     self.assertEqual(jobs.manager.started, starts)
 
+    def test_prepared_registration_and_catalog_require_the_original_plan(self):
+        from local_hand_jobs.contract import JobError
+        from local_hand_jobs.ledger_jobs import manifest_digest
+        from local_hand_jobs.result_reader import result_name
+        self.jobs = self.new_jobs()
+        status = self.prepare("plan")
+        operation = status["operation_id"]
+        before = self.jobs.state.events("job", operation)
+        broker = self.jobs.broker
+        for case in ("valid", "cache", "source", "wheel path", "missing pair"):
+            with self.subTest(case=case):
+                # Work on a detached copy of the compact fixture's record.
+                row = self.jobs.state.get("job", operation)
+                record, plan = row["record"], row["plan"]["execution"]
+                result = record["runner_result"]
+                prepared = result["prepared"]
+                execution = "job-" + operation + "-business"
+                site = {"runtime-venv/lib/python3.12/site-packages/test.py": "c" * 64}
+                prepared["files"].update(site)
+                bound = prepared["bindings"]
+                bound.update(source_commit=prepared["source_commit"],
+                             runtime_digest=prepared["files"]["runtime-venv/bin/python"],
+                             installed_payload_digest=consumer._sha(json.dumps(site).encode()),
+                             source_digest=manifest_digest(plan["source"]["blobs"]))
+                facts = dict(bound, inputs_stable=True, cache_digest=manifest_digest(plan["build_cache"]["files"]))
+                result.update(execution_id=execution, facts=facts, bindings=bound)
+                result["evidence_snapshot"]["members"].append(result_name(execution))
+                if case != "missing pair":
+                    result["evidence_snapshot"]["members"].extend(["prepared-source.zip", "prepared-wheel.whl"])
+                if case == "cache":
+                    plan["build_cache"]["files"]["extra.whl"] = "f" * 64
+                if case == "source":
+                    plan["source"]["blobs"]["extra.py"] = "e" * 40
+                if case == "wheel path":
+                    plan["prepared"]["wheel"] += ".other"
+                seal, = record["seals"]
+                seal["bindings"].update(bound)
+                record["frozen_snapshot"]["bindings"] = seal["bindings"]
+                pending = dict(row, record=dict(record, seals=[]))
+                if case == "valid":
+                    self.assertIn("prepared_facts", broker._seal_changes(pending, seal, "SUCCEEDED"))
+                else:
+                    with self.assertRaises(JobError) as caught:
+                        broker._seal_changes(pending, seal, "SUCCEEDED")
+                    self.assertEqual(caught.exception.code, "CONFLICT")
+                record["prepared_facts"].update(prepared)
+                with mock.patch.object(broker, "registry") as catalog:
+                    broker._catalog(row)
+                    self.assertEqual(catalog.register_prepared.call_count, int(case == "valid"))
+                    catalog.register_evidence.assert_called_once()
+        self.assertEqual(self.jobs.state.events("job", operation), before)
+        self.assertEqual(broker.status(operation, self.jobs.owner), status)
+
     def test_prepared_wheel_bytes_are_checked_before_publication(self):
         from local_hand_jobs.result_reader import result_name
         sources = {"source.py": b"pass\n"}
@@ -642,12 +695,25 @@ class PreparedSourceTests(BundleFixture, unittest.TestCase):
                     consumer._source(files, "test:prepared", consumer._sha(status))
                 self.assertEqual(caught.exception.code, "INVALID_INPUT")
 
+    def helper_inventory(self, snapshot):
+        site = {"runtime-venv/lib/python3.12/site-packages/示例.py": "d" * 64}
+        snapshot.bindings["installed_payload_digest"] = consumer._sha(json.dumps(site, sort_keys=True).encode())
+        bindings = {k: v for k, v in snapshot.bindings.items() if k not in ("prepared_ref", "source_operation_id")}
+        files = {"source/" + name: consumer._sha(body) for name, body in self.admitted.items()}
+        files.update({"build-venv/bin/python": "b" * 64, "runtime-venv/bin/python": "b" * 64,
+                      "wheels/test.whl": bindings["wheel_digest"], **site})
+        root = "/work/" + OP
+        prepared = dict(root=root, source_root=root + "/source", build_python=root + "/build-venv/bin/python",
+                        runtime_python=root + "/runtime-venv/bin/python", wheel=root + "/wheels/test.whl",
+                        source_commit=bindings["source_commit"], wheel_digest=bindings["wheel_digest"],
+                        readonly_enforced=True, source_blobs=source_blobs(self.admitted), files=files, bindings=bindings)
+        facts = {key: bindings[key] for key in ("source_digest", "source_commit", "environment_fingerprint")}
+        return prepared, dict(facts, inputs_stable=True)
+
     def test_prepared_source_must_match_the_helper_inventory_and_input_observation(self):
         fixture = self.source_fixture(source_zip(self.admitted.items()))
         snapshot = fixture.snapshot
-        original = dict(source_blobs=source_blobs(self.admitted),
-                        files={"source/" + name: consumer._sha(body) for name, body in self.admitted.items()})
-        facts = {key: snapshot.bindings[key] for key in ("source_digest", "source_commit")}
+        original, facts = self.helper_inventory(snapshot)
         for case, inventory, observation in (
             ("valid", original, facts),
             ("blobs", dict(original, source_blobs={}), facts),
@@ -668,6 +734,85 @@ class PreparedSourceTests(BundleFixture, unittest.TestCase):
                         fixture.store.seal(OP)
                     self.assertEqual(caught.exception.code, "CONFLICT")
                     self.assertEqual(fixture.registered, before)
+
+    def helper_result(self, case):
+        from local_hand_jobs.result_reader import result_name
+        fixture = self.source_fixture(source_zip(self.admitted.items()))
+        snapshot = fixture.snapshot
+        prepared, facts = self.helper_inventory(snapshot)
+        files = prepared["files"]
+        if case == "environment":
+            facts["environment_fingerprint"] = "e" * 64
+        elif case == "unstable":
+            facts["inputs_stable"] = 1
+        elif case == "missing interpreter":
+            del files["build-venv/bin/python"]
+        elif case == "site":
+            files[next(name for name in files if "/site-packages/" in name)] = "f" * 64
+        elif case == "empty site":
+            prepared["files"] = {k: v for k, v in files.items() if "/site-packages/" not in k}
+        elif case == "wheel":
+            files["wheels/test.whl"] = "f" * 64
+        elif case == "runtime":
+            files["runtime-venv/bin/python"] = "f" * 64
+        elif case == "build path":
+            prepared["build_python"] = prepared["runtime_python"]
+        elif case == "runtime path":
+            prepared["runtime_python"] = prepared["build_python"]
+        elif case == "source path":
+            prepared["source_root"] = prepared["root"] + "/build-source"
+        elif case == "wheel path":
+            prepared["wheel"] = prepared["root"] + "/wheels/missing.whl"
+        else:
+            self.assertEqual(case, "valid")
+        execution = f"job-{OP}-business"
+        name = result_name(execution)
+        members = (*snapshot.members, name)
+        result = dict(execution_id=execution, phase="business", outcome="SUCCEEDED", effects_checked=True,
+                      business_started=True, prepared=prepared, facts=facts, bindings=prepared["bindings"],
+                      evidence_snapshot=dict(members=list(members)))
+        (fixture.source / name).write_bytes(consumer._json(result))
+        (fixture.source / name).chmod(0o600)
+        proof = dict(state="EXITED", execution_id=execution, helper_result_verified=True,
+                     future_start_blocked=True, tree_exited=True, collectors_stopped=True,
+                     writers_stopped=True, effects_checked=True, exit_code=0, result=result)
+        data = dict(phase="AWAITING_SEAL", outcome="SUCCEEDED", business_started=True,
+                    runner_result=result, exit_proof=proof)
+        intent = dict(phase="BUSINESS", handles=dict(business=dict(execution_id=execution)))
+        event, = snapshot.broker_events
+        events = (dict(event, seq=4, kind="EXECUTION_INTENT", data_json=json.dumps(intent)),
+                  dict(event, data_json=json.dumps(data)))
+        fixture.snapshot = replace(snapshot, broker_events=events, members=members,
+                                   quiescence=replace(snapshot.quiescence, execution_id=execution))
+        return fixture
+
+    conflicts = ("environment", "unstable", "missing interpreter", "site", "empty site", "wheel",
+                 "runtime", "build path", "runtime path", "source path", "wheel path")
+
+    def test_prepared_installation_checked_before_seal(self):
+        files, raw, seal = self.sealed_job(self.helper_result("valid"))
+        self.assertEqual(consumer._source(files, "test:prepared", consumer._sha(raw))["seal_id"], seal["seal_id"])
+        for case in self.conflicts:
+            with self.subTest(case=case):
+                fixture = self.helper_result(case)
+                with self.assertRaises(EvidenceError) as caught:
+                    fixture.store.seal(OP)
+                self.assertEqual(caught.exception.code, "CONFLICT")
+                self.assertEqual(fixture.registered, {})
+
+    def test_legacy_prepared_installation_checked_after_outer_verification(self):
+        from local_hand_jobs import ledger_jobs
+        for case in self.conflicts:
+            with self.subTest(case=case):
+                fixture = self.helper_result(case)
+                with mock.patch.object(ledger_jobs, "validate_prepared_observation", create=True):
+                    files, raw, seal = self.sealed_job(fixture)
+                verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
+                    operation_id=OP, seal_id=seal["seal_id"], seal_sha256=seal["seal_sha256"])
+                with self.assertRaises(consumer.ArchiveError) as caught:
+                    consumer._source(files, "test:prepared", consumer._sha(raw))
+                self.assertEqual(caught.exception.code, "INVALID_INPUT")
+                self.assertIn("Prepared output differs", str(caught.exception))
 
     def test_source_identity_uses_paths_and_bytes_in_any_order(self):
         for entries in (self.admitted.items(), reversed(self.admitted.items())):

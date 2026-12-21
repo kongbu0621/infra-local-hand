@@ -1926,8 +1926,6 @@ def _helper(plan):
                 if plan["kind"] == "ledger.prepare" and output["outcome"] == "SUCCEEDED":
                     output["prepared"] = _inventory_prepared(plan)
                     prepared = output["prepared"]
-                    payload = {name: digest for name, digest in prepared["files"].items()
-                               if name.startswith("runtime-venv/") and "/site-packages/" in name}
                     # Deliver the exact wheel and fixed source alongside their
                     # build/install logs; original venvs stay bound in place.
                     import zipfile
@@ -1942,7 +1940,7 @@ def _helper(plan):
                     finally: os.close(source_fd)
                     prepared["bindings"] = {"source_commit": ledger_jobs.SOURCE_COMMIT,
                         "source_digest": output["facts"]["source_digest"], "wheel_digest": prepared["wheel_digest"],
-                        "installed_payload_digest": hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+                        "installed_payload_digest": ledger_jobs.installed_payload_digest(prepared["files"]),
                         "runtime_digest": hashlib.sha256(ledger_jobs._regular_bytes(prepared["runtime_python"])).hexdigest(),
                         "environment_fingerprint": output["facts"]["environment_fingerprint"]}
                 output["effects_checked"] = plan["kind"] != "ledger.nas.roundtrip" and output["outcome"] == "SUCCEEDED"

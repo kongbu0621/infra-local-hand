@@ -119,8 +119,17 @@ IDs inside `prepared-source.zip`. The fixed helper uses uncompressed ZIP
 entries. Readers check up to 20,000 files without extracting or executing
 them. A full helper result also binds each source file's SHA-256. Reordering
 the same files preserves the source identity. Missing, extra, duplicate or
-changed files invalidate it. Keep any conflicting historical archive intact.
-Reading a historical preparation does not grant permission to use it.
+changed files invalidate it.
+
+For a full helper result, the reader also checks the recorded input and
+environment observations, the wheel and interpreter paths, the runtime
+interpreter digest and the digest of installed files under `site-packages`.
+These checks use the sealed inventory without accessing the original host.
+Before registration and on restart, the broker compares the result with
+the original plan, including the admitted source and build cache. A
+conflicting historical result remains queryable but grants no usable
+reference. Keep its evidence intact. Follow-up tasks verify the local
+files and the sealed digests again before running the fixed program.
 
 For a full workspace edit, the original edit, final report, source commit
 and runner result must agree. The fixed validation must have succeeded once

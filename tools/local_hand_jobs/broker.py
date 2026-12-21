@@ -27,6 +27,35 @@ def thaw(value):
     return value
 
 
+def _matches_preparation(row, prepared, bound):
+    """Recheck a full helper result against its own stored plan, including after restart."""
+    from .ledger_jobs import manifest_digest, validate_prepared_observation
+    from .result_reader import result_name
+
+    result = row["record"].get("runner_result", {})
+    if not isinstance(result, dict) or not isinstance(prepared, dict):
+        return False
+    if "execution_id" not in result:
+        return True  # Compact manager result, without the fixed helper's inventory.
+    execution = f"job-{row['id']}-business"
+    try:
+        plan = row["plan"]["execution"]
+        facts = result["facts"]
+        validate_prepared_observation(prepared, bound, facts)
+        return (result["execution_id"] == execution
+                and {result_name(execution), "prepared-wheel.whl", "prepared-source.zip"}
+                <= set(result["evidence_snapshot"]["members"])
+                and all(prepared[key] == plan["prepared"][key] for key in
+                        ("root", "source_root", "build_python", "runtime_python", "wheel", "source_commit"))
+                and prepared["bindings"] == result["prepared"]["bindings"]
+                and prepared["files"] == result["prepared"]["files"]
+                and prepared["source_blobs"] == plan["source"]["blobs"]
+                and bound["source_digest"] == manifest_digest(plan["source"]["blobs"])
+                and facts["cache_digest"] == manifest_digest(plan["build_cache"]["files"]))
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def phase_plan(row, phase, grant, *, allocation=None, observation=None, parent=None, evidence_store_root=None,
                manager_binding=None):
     """Pure phase declaration used by original delivery and trusted inspection.
@@ -127,7 +156,9 @@ class Broker:
             return
         record, plan = row["record"], row["plan"]
         prepared = record.get("prepared_facts")
-        if prepared and record["evidence"] == "SEALED" and record["outcome"] == "SUCCEEDED":
+        # Keep conflicting historical results queryable without granting a new use.
+        if (prepared and record["evidence"] == "SEALED" and record["outcome"] == "SUCCEEDED"
+                and _matches_preparation(row, prepared, record.get("runner_result", {}).get("bindings"))):
             self.registry.register_prepared(prepared["prepared_ref"], prepared)
             try:
                 current_expected = thaw(self.policy.expected(prepared["profile_ref"]))
@@ -1483,6 +1514,8 @@ class Broker:
             if not isinstance(facts, dict):
                 raise JobError("NOT_SEALED", "Preparation output is incomplete")
             changes["outputs"] = prepared_output(row["id"], seal, facts)
+            if not _matches_preparation(row, facts, seal["bindings"]):
+                raise JobError("CONFLICT", "Prepared inventory differs from the admitted execution")
             ref = changes["outputs"]["prepared_ref"]
             facts = dict(facts, prepared_ref=ref, owner=row["principal"], profile_ref=row["request"]["profile_ref"],
                          expected=row["request"]["expected"], outcome="SUCCEEDED", evidence_state="SEALED", sealed=True, seal=seal["seal_id"])

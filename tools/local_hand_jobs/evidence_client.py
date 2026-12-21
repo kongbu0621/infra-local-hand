@@ -173,7 +173,8 @@ def _directory_count(raw, maximum_count: int) -> int:
 
 def validate_prepared_source(raw, bindings, result):
     """Reconstruct the admitted Git inventory without extracting or running any file."""
-    from .ledger_jobs import MAX_MANIFEST_FILES, git_blob_hasher, manifest_digest
+    from .ledger_jobs import (MAX_MANIFEST_FILES, LedgerPlanError, git_blob_hasher,
+                              manifest_digest, validate_prepared_observation)
 
     try:
         count = _directory_count(raw, MAX_MANIFEST_FILES)
@@ -207,15 +208,14 @@ def validate_prepared_source(raw, bindings, result):
             raise EvidenceError("CONFLICT", "prepared source differs from its admitted digest")
         if isinstance(result, dict) and "execution_id" in result:
             prepared = result["prepared"]
-            if not isinstance(prepared["files"], dict):
-                raise EvidenceError("CONFLICT", "invalid prepared file inventory")
+            validate_prepared_observation(prepared, bindings, result["facts"])
             recorded = {k: v for k, v in prepared["files"].items() if k.startswith("source/")}
-            if (prepared["source_blobs"] != blobs or recorded != files
-                    or result["facts"]["source_digest"] != bindings["source_digest"]
-                    or result["facts"]["source_commit"] != bindings["source_commit"]):
+            if prepared["source_blobs"] != blobs or recorded != files:
                 raise EvidenceError("CONFLICT", "prepared source differs from its execution")
     except EvidenceError:
         raise
+    except LedgerPlanError:
+        raise EvidenceError("CONFLICT", "prepared installation differs from its execution") from None
     except (ValueError, TypeError, KeyError, zipfile.BadZipFile, RuntimeError):
         raise EvidenceError("CONFLICT", "invalid prepared source archive") from None
 
